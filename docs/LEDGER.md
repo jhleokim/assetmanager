@@ -1,7 +1,7 @@
 # 가계부 — 설계와 근거
 
 디어나 가계부 ver7.1.0(구글 시트 템플릿)을 이 앱의 [가계부] 탭으로 옮기면서, 시트가 수식으로 흉내 내던 것을
-데이터 모델과 함수로 다시 세웠다. 계산은 전부 `core/ledger.js`(순수 함수, `core/ledger.test.js` 31건), 화면은 `app/ledger.js`.
+데이터 모델과 함수로 다시 세웠다. 계산은 전부 `core/ledger.js`(순수 함수, `core/ledger.test.js`), 화면은 `app/ledger.js`.
 
 ## 1. 가계부의 정석 — 무엇을 지켰나
 
@@ -35,10 +35,11 @@
 서버(D1)는 바뀌지 않았다. 가계부는 자산과 같은 암호화 봉투 안 `ledger` 에 산다.
 ```
 db.ledger = {
-  settings: { startDay, methods[], tags[], cats[{name, kind, subs[], fixed?, fund?}], budgets{}, fundBudgets{}, updatedAt },
-  entries:  [{ id, date, amount(정수 원, 환불은 음수), kind, cat, sub, memo, method, tag, fund, rule?, updatedAt }],
+  settings: { startDay, methods[], tags[], owners[], cats[{name, kind, subs[], fixed?, fund?}], budgets{}, fundBudgets{}, updatedAt },
+  entries:  [{ id, date, amount(정수 원, 환불은 음수), kind, cat, sub, memo, method, owner, tag, fund, rule?, updatedAt }],
   recurring:[{ id, name, amount, cat, sub, day(1~31), method, active, updatedAt }],
-  events:   [{ id, period:"YYYY-MM", date, budget, memo, updatedAt }]
+  events:   [{ id, period:"YYYY-MM", date, budget, memo, updatedAt }],
+  skipped:  { "<ruleId>@<YYYY-MM>": ts }        // 이 기간엔 이 고정지출 규칙을 만들지 않는다
 }
 ```
 - `kind` 와 `fund` 는 대분류에서 자동으로 정해진다 (`fromCat`). 사용자는 종류를 따로 고르지 않는다.
@@ -68,4 +69,19 @@ python3 tools/import_dieona.py 가계부.xlsx > ledger.json     # stderr 에 요
 `--sample` 을 붙이면 '월별시트 샘플페이지'도 읽는다(검증용: 수입 7,600,000 / 지출 2,435,000 / 저축 2,100,000 이 나와야 한다).
 
 ## 5. 버전
-헤더 좌측 `v1.1.1`. 규칙은 `CHANGELOG.md`.
+헤더 좌측에 표시된다. 규칙은 `CHANGELOG.md`.
+
+## 6. v1.3.0 에서 더한 것
+
+| 무엇 | 왜 |
+|---|---|
+| **사용자** (`entry.owner`) | 자산에는 소유자가 있는데 가계부에는 없었다. 부부가 한 가계부를 쓰면 누가 쓴 돈인지 알 수 없었다. 월별에 사용자별 지출 표가 생긴다. 나가는 돈만 센다(수입·저축 제외, 예비비 포함). |
+| **검색·필터** (`filterEntries`) | 한 달에 수백 건이 쌓이면 목록만으로는 못 찾는다. 키워드는 내용·분류·수단·태그·사용자를 한 번에 본다. |
+| **CSV 내려받기** (`toCsv`) | 지금 보이는(필터된) 항목만 내보낸다. 환불은 음수 그대로 쓴다 — 부호를 잃으면 합계가 안 맞는다. |
+| **규칙 건너뛰기** (`ledger.skipped`) | 규칙에서 만든 항목을 지워도 [고정지출 채우기]가 다시 만들었다. `"<ruleId>@<YYYY-MM>"` 로 그 기간만 건너뛴다. 병합할 때는 합집합 — 한쪽에서 지웠으면 지운 것이다. |
+| **환불 표시** | 지출이면 무조건 `−`+절댓값이라 12,000원 지출과 12,000원 환불이 같아 보였다. 음수 지출은 `[환불] +12,000`. |
+
+### 아직 안 한 것
+- 사용자별 연간 집계 (월별에만 있다).
+- 예산을 사용자별로 나누기.
+- 소분류 단위 필터 (대분류까지만).

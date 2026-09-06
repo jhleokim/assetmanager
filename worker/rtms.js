@@ -34,8 +34,8 @@ export async function fetchMonthFromApi({ lawd, ym, kind, key, fetchImpl = fetch
   return deals;
 }
 
-/** 캐시를 거쳐 한 달치를 얻는다 */
-export async function getMonth({ db, lawd, ym, kind, key, today, fetchImpl, now = Date.now() }){
+/** 캐시를 거쳐 한 달치를 얻는다. 캐시에 없어 실제로 외부 API를 부를 때만 예산을 쓴다. */
+export async function getMonth({ db, lawd, ym, kind, key, today, fetchImpl, now = Date.now(), budget }){
   const cacheKey = `${lawd}:${ym}:${kind}`;
   const closed = isClosedMonth(ym, today) ? 1 : 0;
   const row = await db.prepare("SELECT deals, closed, fetched_at FROM rtms_cache WHERE cache_key = ?")
@@ -43,6 +43,12 @@ export async function getMonth({ db, lawd, ym, kind, key, today, fetchImpl, now 
   if(row && (row.closed || now - row.fetched_at < OPEN_MONTH_TTL_MS))
     return { deals: JSON.parse(row.deals), cached: true };
 
+  if(budget){
+    const b = await budget.take(1);
+    if(!b.ok) throw Object.assign(
+      new Error("오늘 실거래가 조회 한도를 다 썼습니다 (" + b.used + "/" + b.cap + "). 이미 받아둔 달은 그대로 보입니다."),
+      { status: 429, budget: b });
+  }
   const deals = await fetchMonthFromApi({ lawd, ym, kind, key, fetchImpl });
   await db.prepare(`INSERT INTO rtms_cache (cache_key, lawd, ym, kind, deals, n, closed, fetched_at)
                     VALUES (?,?,?,?,?,?,?,?)
@@ -53,9 +59,9 @@ export async function getMonth({ db, lawd, ym, kind, key, today, fetchImpl, now 
 }
 
 /** 최근 n개월을 동시에 (실패한 달은 건너뛰되 첫 오류를 보고) */
-export async function getMonths({ db, lawd, kind, months, key, today, fetchImpl, concurrency = 3 }){
+export async function getMonths({ db, lawd, kind, months, key, today, fetchImpl, concurrency = 3, budget }){
   const yms = recentMonths(today, months);
-  const results = await pool(yms, ym => getMonth({ db, lawd, ym, kind, key, today, fetchImpl }), concurrency);
+  const results = await pool(yms, ym => getMonth({ db, lawd, ym, kind, key, today, fetchImpl, budget }), concurrency);
   const deals = [], errors = [];
   let cachedMonths = 0;
   results.forEach((r, i) => {

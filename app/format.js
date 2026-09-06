@@ -1,5 +1,5 @@
 /** 표시 형식·상수 — 프로토타입에서 가져오되 계산은 하지 않는다 (계산은 core/). */
-export { isoOf, dOf, addDays, todayISO } from "./core/date.js";
+export { isoOf, dOf, addDays, todayISO, todayKST, nowKST } from "./core/date.js";
 
 export const C = { green:"#009178", greenD:"#00705E", red:"#DC231E", navy:"#1B2A5B",
   gray:"#6B7280", grayL:"#9AA5B1", line:"#DCE3E8" };

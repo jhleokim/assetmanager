@@ -6,7 +6,7 @@ import { fmtWon, fmtNum, pnum, todayISO, addDays, PAL, C } from "./format.js";
 import { donutChart, groupedBar, stackedBar, emptyChart } from "./charts.js";
 
 let X = null;                                  // main.js 가 주는 컨텍스트 {S, save, nextId, touch, status, openModal, closeModal}
-const V = { view: "month", key: null, year: null };
+const V = { view: "month", key: null, year: null, filter: {} };
 const $ = (s, root = document) => root.querySelector(s);
 const L = () => X.S.db.ledger;
 const st = () => L().settings;
@@ -82,31 +82,47 @@ function quickRow(prefix, { date, cats, onAdd, defaults = {} }){
   const inAmt = h("input", { type: "text", class: "num", id: prefix + "-amt", placeholder: "예: 45,000 · 1.2만" });
   const inMemo = h("input", { type: "text", id: prefix + "-memo", placeholder: "내용" });
   const selMet = h("select", { id: prefix + "-met" }, opt(["", ...st().methods], defaults.method || ""));
+  const selOwn = h("select", { id: prefix + "-own" }, opt(["", ...(st().owners || [])], defaults.owner || ""));
   const selTag = h("select", { id: prefix + "-tag" }, opt(["", ...st().tags], ""));
   const btn = h("button", { class: "btn primary", type: "button", id: prefix + "-add" }, "＋ 추가");
   const go = () => {
-    const e = onAdd({ date: inDate.value, cat: selCat.value, sub: selSub.value, amount: inAmt.value, memo: inMemo.value.trim(), method: selMet.value, tag: selTag.value });
+    const e = onAdd({ date: inDate.value, cat: selCat.value, sub: selSub.value, amount: inAmt.value,
+                      memo: inMemo.value.trim(), method: selMet.value, owner: selOwn.value, tag: selTag.value });
     if(e){ inAmt.value = ""; inMemo.value = ""; inAmt.focus(); }
   };
   btn.addEventListener("click", go);
   const row = h("div", { class: "qa" }, field(prefix + "-date", "날짜", inDate, 135), field(prefix + "-cat", "대분류", selCat, 105), field(prefix + "-sub", "소분류", selSub, 115),
-    field(prefix + "-amt", "금액(원)", inAmt, 120), field(prefix + "-memo", "내용", inMemo, 170), field(prefix + "-met", "결제수단", selMet, 95), field(prefix + "-tag", "태그", selTag, 75), btn);
+    field(prefix + "-amt", "금액(원)", inAmt, 120), field(prefix + "-memo", "내용", inMemo, 170),
+    field(prefix + "-met", "결제수단", selMet, 95), field(prefix + "-own", "사용자", selOwn, 80),
+    field(prefix + "-tag", "태그", selTag, 75), btn);
   row.addEventListener("keydown", e => { if(e.key === "Enter" && e.target.tagName !== "BUTTON"){ e.preventDefault(); go(); } });
   return row;
 }
-const amountCell = e => h("span", { class: KIND_CLS[e.kind] + (e.amount < 0 ? " neg" : "") }, (e.kind === "income" ? "+" : e.kind === "expense" ? "−" : "") + won(Math.abs(e.amount)));
+/*  지출 −45,000 과 환불 −(-12,000) 이 똑같이 보이면 눈으로 검산할 수 없다.
+    음수 지출은 실제로 돈이 들어온 것이므로 부호를 뒤집고 [환불]로 표시한다. */
+function amountCell(e){
+  const refund = e.kind === "expense" && e.amount < 0;
+  const sign = e.kind === "income" || refund ? "+" : e.kind === "expense" ? "−" : "";
+  return h("span", { class: KIND_CLS[e.kind] + (refund ? " k-in" : "") },
+    refund ? h("span", { class: "badge ok", title: "음수 지출 — 같은 분류에서 빠집니다" }, "환불") : null,
+    sign + won(Math.abs(e.amount)));
+}
 function entryTable(entries, { showCat = true, emptyMsg } = {}){
   const t = table({ columns: [
       { key: "date", label: "날짜", align: "c" },
       ...(showCat ? [{ key: "cat", label: "대분류", align: "c", render: e => [e.cat === "이체" ? h("span", { class: "tag" }, "이체") : e.cat, e.rule != null ? h("span", { class: "badge ok", title: "고정지출 규칙에서 생성" }, "규칙") : null] }] : []),
       { key: "sub", label: "소분류", align: "c" }, { key: "memo", label: "내용" },
       { key: "amount", label: "금액", align: "r", render: amountCell },
-      { key: "method", label: "결제수단", align: "c" }, { key: "tag", label: "태그", align: "c", render: e => e.tag ? h("span", { class: "tag" }, e.tag) : "" },
+      { key: "method", label: "결제수단", align: "c" }, { key: "owner", label: "사용자", align: "c" },
+      { key: "tag", label: "태그", align: "c", render: e => e.tag ? h("span", { class: "tag" }, e.tag) : "" },
       { key: "_x", label: "", align: "c", render: e => h("button", { class: "btn sm", type: "button", "data-del": e.id, title: "삭제" }, "✕") }],
     rows: entries, rowAttrs: e => ({ "data-id": e.id, tabindex: 0, title: "더블클릭 또는 Enter: 수정" }), empty: emptyMsg || "아직 입력이 없습니다" });
   t.addEventListener("click", e => { const b = e.target.closest("button[data-del]"); if(!b) return;
     const id = Number(b.dataset.del), en = L().entries.find(x => x.id === id);
-    if(en && confirm(en.date + " " + (en.memo || en.sub) + " " + won(en.amount) + "원 항목을 삭제할까요?")){ delEntry(id); renderLedger(); X.status("삭제됨"); } });
+    if(en && confirm(en.date + " " + (en.memo || en.sub) + " " + won(en.amount) + "원 항목을 삭제할까요?")){
+      // 규칙에서 만든 것을 지웠다면 그 기간에는 다시 만들지 않는다 (안 그러면 [채우기]마다 되살아난다)
+      if(en.rule != null) L().skipped[LG.skipKey(en.rule, LG.periodKey(en.date, st().startDay))] = Date.now();
+      delEntry(id); renderLedger(); X.status("삭제됨" + (en.rule != null ? " · 이 기간은 규칙에서 건너뜁니다" : "")); } });
   t.addEventListener("dblclick", e => { const tr = e.target.closest("tr[data-id]"); if(tr) openEntryForm(Number(tr.dataset.id)); });
   t.addEventListener("keydown", e => { const tr = e.target.closest("tr[data-id]"); if(!tr || e.target !== tr) return;
     if(e.key === "Enter"){ e.preventDefault(); openEntryForm(Number(tr.dataset.id)); }
@@ -123,6 +139,7 @@ function openEntryForm(id){
       field("le-amt", "금액(원)", h("input", { type: "text", class: "num", id: "le-amt", value: fmtNum(e.amount) })),
       field("le-memo", "내용", h("input", { type: "text", id: "le-memo", value: e.memo || "" })),
       field("le-met", "결제수단", h("select", { id: "le-met" }, opt(["", ...st().methods], e.method || ""))),
+      field("le-own", "사용자", h("select", { id: "le-own" }, opt(["", ...(st().owners || [])], e.owner || ""))),
       field("le-tag", "태그", h("select", { id: "le-tag" }, opt(["", ...st().tags], e.tag || ""))))),
       h("div", { class: "note" }, "환불·취소는 금액을 음수로 적으면 같은 분류에서 빠집니다. 카드대금 결제처럼 내 돈이 자리만 옮기는 건 [이체]로 — 지출에 두 번 잡히지 않습니다.")),
     h("div", { class: "ft" }, h("button", { class: "btn danger", id: "leDel", type: "button" }, "삭제"),
@@ -130,7 +147,9 @@ function openEntryForm(id){
   $("#leCancel").addEventListener("click", X.closeModal);
   $("#leDel").addEventListener("click", () => { if(confirm("이 항목을 삭제할까요?")){ delEntry(id); X.closeModal(); renderLedger(); } });
   $("#leSave").addEventListener("click", () => {
-    if(updateEntry(id, { date: $("#le-date").value, cat: selCat.value, sub: selSub.value, amount: $("#le-amt").value, memo: $("#le-memo").value.trim(), method: $("#le-met").value, tag: $("#le-tag").value })){
+    if(updateEntry(id, { date: $("#le-date").value, cat: selCat.value, sub: selSub.value, amount: $("#le-amt").value,
+                         memo: $("#le-memo").value.trim(), method: $("#le-met").value,
+                         owner: $("#le-own").value, tag: $("#le-tag").value })){
       X.closeModal(); renderLedger(); X.status("수정 저장"); } });
 }
 function sumTable(rows, label, total){
@@ -143,7 +162,7 @@ function renderMonth(){
   const S = st(), P = LG.periodOf(V.key, S.startDay), t = today();
   const entries = L().entries.filter(e => e.date >= P.start && e.date <= P.end).sort(byDateDesc);
   const sum = LG.summarize(L().entries, S, { from: P.start, to: P.end, today: t });
-  const pending = LG.expandRecurring(L().recurring, V.key, S, L().entries);
+  const pending = LG.expandRecurring(L().recurring, V.key, S, L().entries, L().skipped);
   const bud = LG.budgetStatus(sum, S.budgets, S);
   const inPeriod = t >= P.start && t <= P.end;
   const root = $("#lg-month");
@@ -179,13 +198,22 @@ function renderMonth(){
     h("div", { class: "bd", style: { borderTop: "1px solid var(--line)" } }, h("div", { class: "tw", style: { maxHeight: "30vh" } }, sumTable(exp.map(([k, v]) => ({ k, v })), "대분류", sum.expense))));
   const meth = [...sum.byMethod.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => ({ k, v }));
   const tags = [...sum.byTag.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => ({ k, v }));
+  const owners = [...sum.byOwner.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => ({ k, v }));
   const mt = h("div", { class: "grid2" },
     h("div", { class: "box" }, h("h3", null, "결제수단별 ", h("span", { class: "hint" }, "지출만")), h("div", { class: "bd" }, sumTable(meth, "수단", sum.out))),
+    h("div", { class: "box" }, h("h3", null, "사용자별 ", h("span", { class: "hint" }, "지출·예비비")), h("div", { class: "bd" }, sumTable(owners, "사용자", sum.out))),
     h("div", { class: "box" }, h("h3", null, "태그별"), h("div", { class: "bd" }, sumTable(tags, "태그", null))));
   const cal = calendar(P, sum, t);
   const evts = eventsBox();
-  const list = h("div", { class: "box" }, h("h3", null, "이달의 내역 ", h("span", { class: "hint" }, entries.length + "건 · 더블클릭/Enter 수정 · ✕ 삭제")),
-    h("div", { class: "bd" }, h("div", { class: "tw", style: { maxHeight: "70vh" } }, entryTable(entries, { emptyMsg: "이 기간에 입력이 없습니다 — 위 [빠른 입력]" }))));
+  const shown = LG.filterEntries(entries, V.filter);
+  const filtered = shown.length !== entries.length;
+  const fSum = filtered ? shown.reduce((a, e) => a + (e.kind === "expense" ? e.amount : 0), 0) : 0;
+  const list = h("div", { class: "box" },
+    h("h3", null, "이달의 내역 ", h("span", { class: "hint" },
+      (filtered ? shown.length + " / " + entries.length : entries.length) + "건 · 더블클릭/Enter 수정 · ✕ 삭제")),
+    h("div", { class: "bd" }, filterRow(entries, shown, filtered ? fSum : null),
+      h("div", { class: "tw", style: { maxHeight: "70vh" } },
+        entryTable(shown, { emptyMsg: entries.length ? "조건에 맞는 항목이 없습니다" : "이 기간에 입력이 없습니다 — 위 [빠른 입력]" }))));
   replace(root, nav, cards, quick, h("div", { class: "lgcols" }, h("div", null, list), h("div", null, budget, catBox, mt, cal, evts)));
   if(exp.length) donutChart(chart, exp.slice(0, 10).map(([k, v], i) => ({ k, value: v, color: PAL[i % PAL.length] })), fmtWon(sum.expense)); else emptyChart(chart, "지출이 없습니다");
   $("#lgPrev").addEventListener("click", () => { V.key = LG.shiftPeriod(V.key, -1); renderLedger(); });
@@ -193,6 +221,37 @@ function renderMonth(){
   if($("#lgToday")) $("#lgToday").addEventListener("click", () => { V.key = LG.periodKey(today(), st().startDay); renderLedger(); });
   $("#lgFill").addEventListener("click", () => { pending.forEach(e => { e.id = X.nextId(); X.touch(e); L().entries.push(e); }); X.save(); renderLedger(); X.status("고정지출 " + pending.length + "건 생성"); });
 }
+/** 검색·필터 줄. 조건은 화면 상태(V.filter)라 저장하지 않는다. */
+function filterRow(all, shown, filteredExpense){
+  const S = st();
+  const mk = (id, label, vals, key, w) => {
+    const sel = h("select", { id }, opt(["", ...vals], V.filter[key] || ""));
+    sel.addEventListener("change", () => { V.filter[key] = sel.value; renderLedger(); });
+    return field(id, label, sel, w);
+  };
+  const kw = h("input", { type: "text", id: "lf-kw", placeholder: "내용·분류·수단·태그", value: V.filter.kw || "", style: { width: "170px" } });
+  let timer = null;
+  kw.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => {
+    V.filter.kw = kw.value; renderLedger(); const n = $("#lf-kw"); if(n){ n.focus(); n.setSelectionRange(n.value.length, n.value.length); } }, 250); });
+  const reset = h("button", { class: "btn sm", type: "button" }, "조건 지우기");
+  reset.addEventListener("click", () => { V.filter = {}; renderLedger(); });
+  const csv = h("button", { class: "btn sm", type: "button", title: "지금 보이는 항목을 CSV로" }, "CSV 내려받기");
+  csv.addEventListener("click", () => {
+    const name = "가계부_" + V.key + (shown.length !== all.length ? "_필터" : "") + ".csv";
+    X.download(name, new Blob(["\ufeff" + LG.toCsv(shown)], { type: "text/csv;charset=utf-8" }));
+    X.status(name + " 내려받음 (" + shown.length + "건)");
+  });
+  const has = Object.values(V.filter).some(Boolean);
+  return h("div", { class: "qa lgfilter", style: { marginBottom: "8px" } },
+    field("lf-kw", "검색", kw),
+    mk("lf-fcat", "대분류", catList(), "cat", 105),
+    mk("lf-fmet", "결제수단", S.methods, "method", 95),
+    mk("lf-fown", "사용자", S.owners || [], "owner", 80),
+    mk("lf-ftag", "태그", S.tags, "tag", 75),
+    has ? reset : null, csv,
+    filteredExpense != null ? h("span", { class: "note" }, "선택분 지출 " + fmtWon(filteredExpense)) : null);
+}
+
 function calendar(P, sum, t){
   const ns = new Set(sum.noSpendDays), cells = [];
   const first = new Date(Date.UTC(+P.start.slice(0, 4), +P.start.slice(5, 7) - 1, +P.start.slice(8, 10)));
@@ -301,14 +360,17 @@ function renderSet(){
   const inSd = h("input", { type: "number", min: 1, max: 28, id: "ls-sd", value: S.startDay, style: { width: "70px" } });
   const inMet = h("input", { type: "text", id: "ls-met", value: S.methods.join(", "), style: { width: "360px" } });
   const inTag = h("input", { type: "text", id: "ls-tag", value: S.tags.join(", "), style: { width: "360px" } });
+  const inOwn = h("input", { type: "text", id: "ls-own", value: (S.owners || []).join(", "), style: { width: "260px" } });
   const bBasic = h("button", { class: "btn primary", type: "button" }, "저장");
   bBasic.addEventListener("click", () => {
     const sd = LG.normStartDay(inSd.value);
-    saveSettings({ startDay: sd, methods: splitList(inMet.value), tags: splitList(inTag.value) });
+    saveSettings({ startDay: sd, methods: splitList(inMet.value), tags: splitList(inTag.value), owners: splitList(inOwn.value) });
     V.key = LG.periodKey(today(), sd); X.status("가계부 설정 저장"); renderLedger(); });
   const basic = h("div", { class: "box" }, h("h3", null, "기본"), h("div", { class: "bd" },
-    h("div", { class: "qa" }, field("ls-sd", "회계월 시작일 (1~28)", inSd), field("ls-met", "결제수단 (쉼표로 구분)", inMet), field("ls-tag", "태그 (쉼표로 구분)", inTag), bBasic),
-    h("p", { class: "note" }, "월급날 기준으로 가계부를 쓰면 시작일을 그 날로. 예: 25일 → 1/25~2/24 가 \"1월\" 기간. 29~31일은 달마다 없는 날이 있어 28일까지만 받습니다.")));
+    h("div", { class: "qa" }, field("ls-sd", "회계월 시작일 (1~28)", inSd), field("ls-met", "결제수단 (쉼표로 구분)", inMet),
+      field("ls-own", "사용자 (쉼표로 구분)", inOwn), field("ls-tag", "태그 (쉼표로 구분)", inTag), bBasic),
+    h("p", { class: "note" }, "월급날 기준으로 가계부를 쓰면 시작일을 그 날로. 예: 25일 → 1/25~2/24 가 \"1월\" 기간. 29~31일은 달마다 없는 날이 있어 28일까지만 받습니다."),
+    h("p", { class: "note" }, "사용자는 누가 쓴 돈인지 구분하려는 항목입니다. 부부가 한 가계부를 쓰면 [월별]의 사용자별 표에서 나뉘어 보입니다. 실명 대신 별칭을 권장합니다.")));
   /* 분류 */
   const catRows = S.cats.map((c, i) => ({ ...c, i }));
   const catT = table({ columns: [

@@ -61,3 +61,13 @@ CREATE TABLE IF NOT EXISTS rtms_cache (
   fetched_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_rtms_open ON rtms_cache(closed, fetched_at);
+
+-- 외부 API 일일 사용량 (worker/budget.js).
+-- 공공데이터 키에는 일일 한도가 있는데 Access를 통과한 사람이면 누구나 반복 호출할 수 있었다.
+-- 캐시에 없어 실제로 나가는 요청만 센다. 이 테이블이 없으면 제한 없이 동작한다.
+CREATE TABLE IF NOT EXISTS api_budget (
+  day  TEXT NOT NULL,                 -- KST 기준 YYYY-MM-DD
+  kind TEXT NOT NULL,                 -- 'rtms'
+  n    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, kind)
+);

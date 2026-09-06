@@ -6,7 +6,7 @@ import { buildRows, totals, groupSum, resolveLoanLinks, loansFor, loanToValue } 
 import { reconstruct, indexHistory, priceAt } from "./core/timeseries.js";
 import { pool } from "./core/pool.js";
 import * as F from "./format.js";
-import { fmtWon, fmtNum, fmtPct, pnum, todayISO, dOf, addDays, isoOf, maskAcct, marketOf,
+import { fmtWon, fmtNum, fmtPct, pnum, todayISO, nowKST, dOf, addDays, isoOf, maskAcct, marketOf,
          C, PAL, CLS_COLOR, CLASSES, CATS, MODES, MODE_DESC, DEFMODE, INDEXES, RTMS_KINDS, LAWD, OWNERS_DEFAULT } from "./format.js";
 import { emptyChart, lineChart, donutChart, groupedBar, stackedBar, stackedArea, treemap } from "./charts.js";
 import * as Store from "./store.js";
@@ -26,7 +26,7 @@ const S = {
   rows: [], tot: null, links: new Map(),
   sel: { asset: null, cat: null, re: null }, sort: { f: null, dir: 1 },
   deals: [], reSummary: null, online: true, syncing: false, dirty: false,
-  offline: false, pendingVerifier: null, vaultBytes: 0
+  offline: false, pendingVerifier: null, vaultBytes: 0, households: [], booted: false
 };
 const ctx = () => ({ quotes: S.quotes, fx: S.fx, ref: todayISO(), taxRate: S.db.set.afterTax ? TAX_INTEREST : 0 });
 const status = m => { $("#status").textContent = m; };
@@ -69,7 +69,8 @@ async function goOnline(){
   try{
     const me = await api.me();
     S.me = me.user;
-    S.hh = me.households.find(h => h.id === S.hh.id) || me.households[0];
+    S.households = me.households || [];
+    S.hh = S.households.find(x => x.id === S.hh.id) || S.households[0];
     S.offline = false;
     if(S.pendingVerifier){                      // 오프라인에서 처음 정한 잠금 암호를 이제 등록한다
       await api.household.setVerifier(S.hh.id, S.pendingVerifier);
@@ -104,7 +105,8 @@ const TABS = [["dash","대시보드"],["assets","자산 목록"],["cat","카테�
 function showTab(id){
   TABS.forEach(([t]) => { $("#p-" + t).classList.toggle("on", t === id);
     const b = $("#nav-" + t); if(b){ b.classList.toggle("on", t === id); b.setAttribute("aria-selected", String(t === id)); } });
-  S.db.set.tab = id;
+  if(S.db.set.tab !== id && S.booted){ S.db.set.tab = id; save(); }   // 부팅 중엔 저장하지 않는다 (dirty 로 만들 이유가 없다)
+  else S.db.set.tab = id;
   if(id === "trend") $("#trNote").textContent = "스냅샷 " + S.db.snaps.length + "건";
   if(id === "ledger") renderLedger();
 }
@@ -601,7 +603,8 @@ async function fetchAllHistory(){
 }
 function saveSnapshot(){
   const detail = {}; groupSum(S.rows, "cat").forEach(g => detail[g.k] = Math.round(g.value));
-  const ts = new Date().toISOString().slice(0, 19);
+  //  toISOString() 은 UTC라 KST 새벽에 저장하면 전날로 기록된다 (하루 1건 중복 제거도 어긋난다)
+  const ts = nowKST();
   S.db.snaps = S.db.snaps.filter(s => s.ts.slice(0, 10) !== ts.slice(0, 10));      // 하루 1건
   S.db.snaps.push({ ts, asset: S.tot.asset, debt: S.tot.debt, net: S.tot.net, basis: S.tot.basis, detail });
   save(); status("스냅샷 저장 (총 " + S.db.snaps.length + "건)");
@@ -661,13 +664,46 @@ const GUIDE = [
   ["출처", "국내 시세: 네이버 금융 / 해외·지수: Yahoo Finance / 환율: Frankfurter(ECB) / 실거래가: 국토교통부 OpenAPI. 모두 서버가 조회하며 인증키는 서버에만 있습니다."]];
 function renderSettings(){
   replace($("#guide"), h("ul", { style: { margin: 0, paddingLeft: "18px", lineHeight: 1.9 } }, GUIDE.map(([t, b]) => h("li", null, h("b", null, t), " — ", b))));
-  replace($("#acctInfo"), h("b", null, S.me.email), " · 가구 ", h("b", null, S.hh.name), " (" + S.hh.role + ")",
+  const many = S.households.length > 1;
+  replace($("#acctInfo"), h("b", null, S.me.email), " · 가구 ",
+    many ? h("select", { id: "hhSel", title: "속한 가구가 여럿입니다" },
+        S.households.map(x => h("option", { value: x.id, selected: x.id === S.hh.id }, x.name + " (" + x.role + ")")))
+      : [h("b", null, S.hh.name), " (" + S.hh.role + ")"],
     h("label", { style: { marginLeft: "14px" } }, h("input", { type: "checkbox", id: "setTax", checked: !!S.db.set.afterTax }), " 이자 세후(15.4%)로 표시"));
   $("#setTax").addEventListener("change", e => { S.db.set.afterTax = e.target.checked; save(); renderAll(); });
+  if(many) $("#hhSel").addEventListener("change", async e => {
+    const id = e.target.value;
+    if(id === S.hh.id) return;
+    if(!confirm("가구를 바꾸면 그 가구의 잠금 암호로 다시 열어야 할 수 있습니다. 계속할까요?")){ e.target.value = S.hh.id; return; }
+    if(S.dirty) await syncUp();
+    await Store.setActiveHousehold(id);
+    location.reload();
+  });
+  paintBackup();
   paintStore();
 }
+/** 백업 안내 — 잠금 암호를 잃으면 서버 봉투도 못 연다. 유일한 대비는 JSON 백업이다. */
+const BACKUP_STALE_DAYS = 30;
+async function paintBackup(){
+  const meta = await Store.getMeta(S.hh.id);
+  const has = S.db.assets.length || S.db.ledger.entries.length;
+  const days = meta.exportedAt ? Math.floor((Date.now() - meta.exportedAt) / 86400e3) : null;
+  const stale = has && (days === null || days >= BACKUP_STALE_DAYS);
+  const box = $("#backupMsg");
+  box.className = stale ? "warn" : "note";
+  replace(box, stale
+    ? ["⚠ ", h("b", null, days === null ? "아직 백업한 적이 없습니다" : days + "일째 백업하지 않았습니다"),
+       " — 잠금 암호를 잃으면 서버 봉투도 열 수 없습니다. 아래 [JSON 백업 내보내기]를 개인 저장매체에 보관하세요."]
+    : ["마지막 백업 ", h("b", null, days + "일 전"), " · 잠금 암호를 잃으면 복구 수단은 이 백업뿐입니다."]);
+}
 function download(name, blob){ const a = h("a", { href: URL.createObjectURL(blob), download: name }); document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); }
-function exportJson(){ download("가족자산_백업_" + todayISO().replace(/-/g, "") + ".json", new Blob([JSON.stringify(S.db, null, 1)], { type: "application/json" })); status("JSON 백업 내려받음"); }
+async function exportJson({ quiet = false } = {}){
+  download("가족자산_백업_" + todayISO().replace(/-/g, "") + ".json",
+           new Blob([JSON.stringify(S.db, null, 1)], { type: "application/json" }));
+  await Store.setMeta(S.hh.id, { exportedAt: Date.now() });
+  paintBackup();
+  if(!quiet) status("JSON 백업 내려받음 — 개인 저장매체에 보관하세요");
+}
 function exportCsv(){
   const cols = ACOLS.filter(c => !c.key.startsWith("_"));
   const cell = v => { const t = String(v == null ? "" : v); return /[",\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
@@ -682,7 +718,7 @@ function importJson(file){
       const d = JSON.parse(fr.result);
       if(!d || (!Array.isArray(d.assets) && !(d.ledger && Array.isArray(d.ledger.entries)))) throw new Error("형식이 올바르지 않습니다");
       if(!confirm("현재 데이터에 백업 파일을 병합합니다 (같은 id는 최신 쪽). 계속할까요?")) return;
-      exportJson();                                           // 되돌릴 수 있게 현재 상태를 먼저 내려받는다
+      await exportJson({ quiet: true });                       // 되돌릴 수 있게 현재 상태를 먼저 내려받는다
       S.db = Store.merge(Store.migrate(d), S.db);
       await save({ syncNow: true }); boot2(); status("불러오기 완료 — 자산 " + S.db.assets.length + "건 · 가계부 " + S.db.ledger.entries.length + "건");
     }catch(e){ alert("불러오기 실패: " + e.message); }
@@ -702,7 +738,7 @@ function bind(){
   renderNav();
   $("#today").textContent = " " + new Date().toLocaleDateString("ko-KR", { year: "numeric", month: "long", day: "numeric" });
   $("#ver").textContent = "v" + VERSION; document.title += " v" + VERSION;
-  initLedger({ S, save, nextId, touch, status, openModal, closeModal });
+  initLedger({ S, save, nextId, touch, status, openModal, closeModal, download });
   $("#btnRefresh").addEventListener("click", async () => { const b = $("#btnRefresh"); b.disabled = true;
     try{ await refreshQuotes(); }catch(e){ progress(0, 0); status("시세 갱신 실패: " + e.message); } b.disabled = false; });
   $("#btnSnap").addEventListener("click", saveSnapshot);
@@ -816,7 +852,11 @@ async function boot(){
     }
     S.offline = true;
   }
-  S.me = me.user; S.hh = me.households[0];
+  S.me = me.user;
+  S.households = me.households || [];
+  const savedHh = await Store.getActiveHousehold();
+  S.hh = S.households.find(x => x.id === savedHh) || S.households[0];
+  if(!S.hh){ status("이 계정이 속한 가구가 없습니다."); return; }
 
   S.key = await Store.storedKey(S.hh.id);
   if(!S.key) S.key = await askPassphrase({ first: !S.hh.verifier });
@@ -827,7 +867,7 @@ async function boot(){
   active().forEach(a => { const k = priceKey(a);
     if(a.cls === "부동산" && a.value) S.quotes[k] = +a.value;
     else { const ks = Object.keys(S.db.hist[k] || {}).sort(); if(ks.length){ S.quotes[k] = S.db.hist[k][ks.at(-1)]; S.quoteAt[k] = ks.at(-1); } } });
-  bind(); boot2();
+  bind(); boot2(); S.booted = true;
   if(S.offline){
     syncMsg("오프라인 — 이 기기에만 저장됩니다", true);
     status("오프라인 모드 — 입력한 내용은 이 기기에 저장되고, 다시 연결되면 자동으로 올라갑니다");

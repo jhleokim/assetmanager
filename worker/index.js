@@ -15,9 +15,11 @@
 import { verifyAccessJWT } from "./access.js";
 import { ensureUser, householdsFor, memberRole, getVault, putVault, setVerifier, invite } from "./sync.js";
 import { getMonths, estimate } from "./rtms.js";
+import { budgetFor, usage, RTMS_DAILY_CAP } from "./budget.js";
 import { krQuote, usQuote, krHistory, usHistory, fx, cached } from "./quote.js";
 import { pool } from "../core/pool.js";
 import { toB64 } from "../core/bytes.js";
+import { todayKST } from "../core/date.js";
 
 const INDEXES = { "S&P 500": "^GSPC", "NASDAQ 100": "^NDX", "KOSPI": "^KS11", "KOSDAQ": "^KQ11" };
 const json = (data, status = 200, extra = {}) => new Response(JSON.stringify(data), {
@@ -34,7 +36,9 @@ const SECURITY = {
   "permissions-policy": "geolocation=(), camera=(), microphone=()"
 };
 
-const todayISO = () => new Date().toISOString().slice(0, 10);
+/*  Worker 는 UTC로 돈다. 그냥 toISOString() 을 쓰면 KST 00~09시에 하루가 밀려
+    실거래가 월 목록과 캐시 만료 판정이 어긋난다. 이 앱은 한국 날짜로 다룬다. */
+const todayISO = () => todayKST();
 
 export default {
   async fetch(request, env, ctx){
@@ -111,11 +115,14 @@ async function route(request, env, url){
     if(!/^\d{5}$/.test(lawd)) return err("lawd는 5자리 법정동코드");
     const kind = q.get("kind") || "아파트";
     const months = Math.min(24, Math.max(1, Number(q.get("months")) || 6));
-    const r = await getMonths({ db, lawd, kind, months, key: env.RTMS_KEY, today: todayISO() });
+    const day = todayISO();
+    const r = await getMonths({ db, lawd, kind, months, key: env.RTMS_KEY, today: day,
+                               budget: budgetFor(db, day, RTMS_DAILY_CAP) });
     const est = estimate(r.deals, { complex: q.get("complex") || "", area: Number(q.get("area")) || 0 });
     return json({ lawd, kind, months: r.months, cachedMonths: r.cachedMonths, errors: r.errors,
                   deals: est.matched.length ? est.matched : r.deals.slice(0, 500),
-                  totalDeals: r.deals.length, summary: est.summary, msg: est.msg });
+                  totalDeals: r.deals.length, summary: est.summary, msg: est.msg,
+                  budget: await usage(db, { day, cap: RTMS_DAILY_CAP }) });
   }
 
   /* ── 이하 개인 데이터: 사용자 식별 필요 ── */

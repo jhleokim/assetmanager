@@ -54,3 +54,19 @@ export function minISO(a, b){
 export function todayISO(now = new Date()){
   return isoOf(new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())));
 }
+
+/* ── 시간대 ────────────────────────────────────────────────────────────
+ *  이 앱은 한국 가계·자산을 다룬다. 그런데 Worker는 UTC로 돌기 때문에
+ *  new Date().toISOString() 을 그대로 쓰면 KST 00~09시에 하루가 밀린다.
+ *  브라우저는 사용자의 지역 시간이라 문제가 없지만, 서버·저장 시각은 명시적으로 KST로 다룬다. */
+export const KST_OFFSET_MS = 9 * 3600_000;
+
+/** KST 기준 오늘 "YYYY-MM-DD" */
+export function todayKST(now = new Date()){
+  return new Date(now.getTime() + KST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+/** KST 기준 "YYYY-MM-DDTHH:MM:SS" (스냅샷 등 기록 시각) */
+export function nowKST(now = new Date()){
+  return new Date(now.getTime() + KST_OFFSET_MS).toISOString().slice(0, 19);
+}

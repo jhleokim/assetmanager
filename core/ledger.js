@@ -23,6 +23,8 @@ export function defaultSettings(){
     startDay: 1,
     methods: ["신용카드", "체크카드", "현금", "계좌이체"],
     tags: ["소비", "투자", "반성"],
+    // 누가 쓴 돈인가. 자산 쪽 소유자와 같은 개념 — 부부가 한 가계부를 쓰면 이게 없으면 구분이 안 된다.
+    owners: ["본인", "배우자", "공동"],
     cats: [
       { name: "수입",     kind: "income",  subs: ["월급", "상여금", "부수입"] },
       { name: "저축",     kind: "saving",  subs: ["적금", "예금", "투자통장", "대출상환", FUND_SUB] },
@@ -91,6 +93,7 @@ export function validate(e, settings){
   const amt = Number(e.amount);
   if(!Number.isFinite(amt) || amt === 0 || Math.round(amt) !== amt) err.push("금액은 0이 아닌 정수(원)");
   if(!KINDS.includes(e.kind)) err.push("종류");
+  if(e.owner != null && typeof e.owner !== "string") err.push("사용자");
   if(e.kind === "transfer") return err;
   const c = catOf(settings, e.cat);
   if(!c) err.push("대분류 없음: " + (e.cat || "(빈칸)"));
@@ -122,7 +125,8 @@ const add = (m, k, v) => m.set(k, (m.get(k) || 0) + v);
 export function summarize(entries, settings, { from, to, today }){
   const S = { from, to, days: daysBetween(from, to) + 1, count: 0,
     income: 0, saving: 0, expense: 0, fixed: 0, variable: 0, fundSpend: 0, fundDeposit: 0, transfer: 0,
-    byCat: new Map(), bySub: new Map(), byMethod: new Map(), byTag: new Map(), byKind: new Map() };
+    byCat: new Map(), bySub: new Map(), byMethod: new Map(), byTag: new Map(), byKind: new Map(),
+    byOwner: new Map() };
   const spendDay = new Set();
   for(const e of entries){
     if(!e || !inRange(e, from, to)) continue;
@@ -137,6 +141,7 @@ export function summarize(entries, settings, { from, to, today }){
     else if(e.kind === "saving"){ S.saving += a; if(e.sub === FUND_SUB) S.fundDeposit += a; }
     else if(e.kind === "expense"){
       if(e.method) add(S.byMethod, e.method, a);
+      add(S.byOwner, e.owner || "(미지정)", a);      // 지출만 — 누가 썼는지가 궁금한 건 나가는 돈이다
       if(e.fund){ S.fundSpend += a; continue; }
       S.expense += a;
       if(isFixedCat(settings, e.cat)) S.fixed += a;
@@ -239,16 +244,55 @@ export function recurringDate(rule, period, startDay = 1){
   if(iso > period.end) iso = period.end;
   return iso;
 }
-/** 기간에 아직 만들지 않은 고정지출 항목을 만든다 (id 없음 — 호출자가 부여). 규칙당 기간당 1건. */
-export function expandRecurring(rules, key, settings, entries){
+/** 규칙을 이번 기간에는 건너뛴다는 표시의 키 */
+export const skipKey = (ruleId, periodKey) => ruleId + "@" + periodKey;
+
+/**
+ * 기간에 아직 만들지 않은 고정지출 항목을 만든다 (id 없음 — 호출자가 부여). 규칙당 기간당 1건.
+ * 이미 만든 것뿐 아니라 사용자가 지운 것도 다시 만들지 않는다 — 지웠는데 되살아나면
+ * [고정지출 채우기]를 누를 때마다 같은 항목이 계속 생긴다.
+ */
+export function expandRecurring(rules, key, settings, entries, skipped = {}){
   const p = periodOf(key, settings.startDay);
   const have = new Set(entries.filter(e => e && e.rule != null && inRange(e, p.start, p.end)).map(e => e.rule));
   const out = [];
   for(const r of rules || []){
-    if(!r || r.active === false || have.has(r.id)) continue;
+    if(!r || r.active === false || have.has(r.id) || skipped[skipKey(r.id, key)]) continue;
     const e = fromCat(settings, { date: recurringDate(r, p, settings.startDay), amount: Math.round(Number(r.amount) || 0),
       cat: r.cat, sub: r.sub, memo: r.name || "", method: r.method || "", tag: r.tag || "", rule: r.id });
     if(!validate(e, settings).length) out.push(e);
   }
   return out;
+}
+
+/* ── 조회 ─────────────────────────────────────────────────────────────── */
+/** 목록 필터. 빈 조건은 무시한다. 키워드는 내용·분류·수단·태그·사용자를 한 번에 본다. */
+export function filterEntries(entries, { kw = "", cat = "", sub = "", method = "", owner = "", tag = "", kind = "" } = {}){
+  const q = String(kw).trim().toLowerCase();
+  return (entries || []).filter(e => {
+    if(!e) return false;
+    if(cat && e.cat !== cat) return false;
+    if(sub && e.sub !== sub) return false;
+    if(method && (e.method || "") !== method) return false;
+    if(owner && (e.owner || "") !== owner) return false;
+    if(tag && (e.tag || "") !== tag) return false;
+    if(kind && e.kind !== kind) return false;
+    if(!q) return true;
+    return [e.memo, e.cat, e.sub, e.method, e.tag, e.owner, String(e.amount)]
+      .some(v => String(v || "").toLowerCase().includes(q));
+  });
+}
+
+export const CSV_COLUMNS = ["날짜", "종류", "대분류", "소분류", "내용", "금액", "결제수단", "사용자", "태그"];
+const csvCell = v => { const t = String(v == null ? "" : v);
+  return /[",\n\r]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+
+/** 엑셀에서 열리는 CSV. 금액은 부호 있는 정수 그대로 둔다 (환불이 음수로 보여야 한다). */
+export function toCsv(entries){
+  const rows = [CSV_COLUMNS.join(",")];
+  for(const e of entries || []){
+    rows.push([e.date, KIND_LABEL[e.kind] || e.kind, e.cat, e.sub, e.memo,
+               e.amount, e.method, e.owner, e.tag].map(csvCell).join(","));
+  }
+  return rows.join("\r\n");
 }

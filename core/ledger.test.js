@@ -1,7 +1,8 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { defaultSettings, periodKey, periodOf, shiftPeriod, normStartDay, yearPeriods, validate, fromCat,
-         summarize, budgetStatus, fundBalance, fundStatus, annual, recurringDate, expandRecurring, FUND_CAT, FUND_SUB } from "./ledger.js";
+         summarize, budgetStatus, fundBalance, fundStatus, annual, recurringDate, expandRecurring, skipKey,
+         filterEntries, toCsv, CSV_COLUMNS, FUND_CAT, FUND_SUB } from "./ledger.js";
 
 const ST = defaultSettings();
 let seq = 1;
@@ -182,4 +183,76 @@ describe("고정지출 규칙", () => {
     assert.equal(again.length, 0, "이미 만든 기간에는 다시 만들지 않는다");
     assert.equal(expandRecurring(rules, "2026-02", ST, [{ ...made[0], id: 1 }]).length, 1, "다른 기간은 만든다");
   });
+});
+
+describe("사용자별 — 부부가 한 가계부를 쓸 때", () => {
+  const entries = [
+    E("2026-01-05", "식비", "마트", 100_000, { owner: "본인" }),
+    E("2026-01-06", "식비", "외식", 50_000, { owner: "배우자" }),
+    E("2026-01-07", "용돈", "A용돈", 200_000, { owner: "본인" }),
+    E("2026-01-08", "식비", "편의점", 3_000),                       // 미지정
+    E("2026-01-09", "수입", "월급", 3_000_000, { owner: "본인" }),   // 수입은 지출 집계에 안 들어간다
+    E("2026-01-10", "저축", "적금", 500_000, { owner: "본인" }),     // 저축도 아니다
+    E("2026-01-11", FUND_CAT, "여행", 70_000, { owner: "배우자" })   // 예비비도 누군가 쓴 돈이다
+  ];
+  const s = summarize(entries, ST, { from: "2026-01-01", to: "2026-01-31" });
+  test("나가는 돈만 사용자별로 모은다 (수입·저축 제외, 예비비 포함)", () => {
+    assert.equal(s.byOwner.get("본인"), 300_000);
+    assert.equal(s.byOwner.get("배우자"), 120_000, "외식 5만 + 예비비 여행 7만");
+    assert.equal(s.byOwner.get("(미지정)"), 3_000);
+    assert.equal([...s.byOwner.values()].reduce((a, b) => a + b, 0), s.out, "합계는 총 지출(월+예비비)과 같다");
+  });
+  test("기본 설정에 사용자 목록이 있다", () => assert.ok(defaultSettings().owners.includes("배우자")));
+  test("사용자는 선택 항목이다", () => assert.deepEqual(validate(E("2026-01-01", "식비", "마트", 1000), ST), []));
+});
+
+describe("고정지출 건너뛰기 (회귀)", () => {
+  const rules = [{ id: 7, name: "관리비", amount: 150000, cat: "고정지출", sub: "주거비", day: 10 }];
+  test("지운 규칙 항목은 다시 만들지 않는다", () => {
+    const made = expandRecurring(rules, "2026-01", ST, []);
+    assert.equal(made.length, 1);
+    // 사용자가 지웠다 → 건너뛰기 표시
+    const skipped = { [skipKey(7, "2026-01")]: Date.now() };
+    assert.equal(expandRecurring(rules, "2026-01", ST, [], skipped).length, 0, "지웠는데 되살아나면 안 된다");
+  });
+  test("건너뛰기는 그 기간에만 적용된다", () => {
+    const skipped = { [skipKey(7, "2026-01")]: Date.now() };
+    assert.equal(expandRecurring(rules, "2026-02", ST, [], skipped).length, 1, "다음 달은 정상 생성");
+  });
+  test("skipKey 형식", () => assert.equal(skipKey(7, "2026-01"), "7@2026-01"));
+});
+
+describe("조회 — 필터와 CSV", () => {
+  const entries = [
+    E("2026-01-05", "식비", "마트", 45_000, { memo: "이마트 장보기", method: "신용카드", owner: "본인", tag: "소비" }),
+    E("2026-01-06", "식비", "외식", 12_000, { memo: "김밥천국", method: "현금", owner: "배우자" }),
+    E("2026-01-07", "수입", "월급", 3_000_000, { memo: "1월 급여", owner: "본인" }),
+    E("2026-01-08", "식비", "외식", -5_000, { memo: "환불", method: "현금" })
+  ];
+  test("빈 조건은 전부 통과", () => assert.equal(filterEntries(entries, {}).length, 4));
+  test("키워드는 내용·분류·수단·태그·사용자를 한 번에 본다", () => {
+    assert.equal(filterEntries(entries, { kw: "이마트" }).length, 1);
+    assert.equal(filterEntries(entries, { kw: "현금" }).length, 2);
+    assert.equal(filterEntries(entries, { kw: "배우자" }).length, 1);
+    assert.equal(filterEntries(entries, { kw: "외식" }).length, 2);
+  });
+  test("대소문자를 가리지 않는다", () => assert.equal(filterEntries([E("2026-01-01", "식비", "마트", 1, { memo: "Costco" })], { kw: "costco" }).length, 1));
+  test("조건은 겹쳐 적용된다", () => {
+    assert.equal(filterEntries(entries, { cat: "식비", method: "현금" }).length, 2);
+    assert.equal(filterEntries(entries, { cat: "식비", owner: "본인" }).length, 1);
+    assert.equal(filterEntries(entries, { kind: "income" }).length, 1);
+  });
+  test("CSV 머리글과 줄 수", () => {
+    const lines = toCsv(entries).split("\r\n");
+    assert.equal(lines[0], CSV_COLUMNS.join(","));
+    assert.equal(lines.length, 5);
+  });
+  test("CSV 는 환불을 음수 그대로 쓴다", () => {
+    assert.ok(toCsv(entries).includes(",-5000,"), "부호를 잃으면 합계가 맞지 않는다");
+  });
+  test("CSV 는 쉼표·따옴표·줄바꿈을 감싼다", () => {
+    const csv = toCsv([E("2026-01-01", "식비", "마트", 1000, { memo: 'a,b "c"\nd' })]);
+    assert.ok(csv.includes('"a,b ""c""\nd"'));
+  });
+  test("빈 목록도 머리글은 나온다", () => assert.equal(toCsv([]), CSV_COLUMNS.join(",")));
 });

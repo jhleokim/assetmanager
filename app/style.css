@@ -59,8 +59,9 @@ main{padding:12px}
 .box .bd{padding:10px 12px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .row label{color:var(--gray);font-size:12px}
-.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-@media(max-width:1100px){.grid2{grid-template-columns:1fr}}
+.grid2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px}
+.grid2>*{min-width:0}
+@media(max-width:1100px){.grid2{grid-template-columns:minmax(0,1fr)}}
 
 /* ---------- 폼 ---------- */
 input[type=text],input[type=number],input[type=date],input[type=password],select,textarea{
@@ -156,7 +157,8 @@ header .ver{font-size:11px;font-weight:600;background:rgba(255,255,255,.18);bord
   border-radius:4px;padding:2px 6px;letter-spacing:.2px}
 .lgnav{margin-bottom:10px}
 .lgcols{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:10px}
-@media(max-width:1100px){.lgcols{grid-template-columns:1fr}}
+.lgcols>*{min-width:0}
+@media(max-width:1100px){.lgcols{grid-template-columns:minmax(0,1fr)}}
 .lgb{padding:5px 0}
 .lgbar{height:8px;background:#E6ECF0;border-radius:4px;overflow:hidden;margin-top:3px}
 .lgbar i{display:block;height:100%;background:var(--green);border-radius:4px}
@@ -177,3 +179,41 @@ tr.lgtot td{background:#DCE8F5;font-weight:700;color:var(--navy);border-top:2px 
 .k-tr{color:var(--gray-l)}
 .btn.accent-on{background:#FFF4D6;border-color:#F2A93B;color:#8A5A00}
 code{background:#EEF2F4;padding:1px 4px;border-radius:3px;font-size:11px}
+
+/* ---------- 좁은 화면 ----------
+   표가 nowrap + 열이 많아 폰에서 가로 스크롤이 심했다. 스크롤 자체는 유지하되
+   (금액이 줄바꿈되면 더 못 읽는다) 글자·여백을 줄이고, 입력 줄은 세로로 쌓는다. */
+.lgfilter{gap:6px}
+@media(max-width:700px){
+  html,body{font-size:12px}
+  header{padding:8px 10px;gap:8px}
+  header .logo{font-size:15px}
+  header .logo span{display:none}
+  nav.tabs{top:46px;padding:4px 8px 0}
+  nav.tabs button{padding:7px 11px;font-size:12px}
+  .cards{grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:6px}
+  .card{padding:7px 9px}
+  .card .v{font-size:14px}
+  .box .bd{padding:8px}
+  table{font-size:11px}
+  thead th,tbody td{padding:5px 6px}
+  /* 입력 줄은 한 줄에 두 칸씩 쌓는다 — 7칸을 가로로 늘어놓으면 못 쓴다 */
+  .qa{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px;align-items:end}
+  .qa .field{min-width:0}
+  .qa .field input,.qa .field select{width:100%!important}
+  .qa button{grid-column:1 / -1}
+  .fgrid{grid-template-columns:minmax(0,1fr)}
+  .box,.card{min-width:0}
+  .modal{margin:0;border-radius:0}
+  .modal .bd{padding:10px}
+  /* 표가 가로로 넘친다는 것을 눈에 보이게 */
+  .tw{-webkit-overflow-scrolling:touch;background:
+    linear-gradient(to right,#fff 30%,rgba(255,255,255,0)),
+    linear-gradient(to right,rgba(255,255,255,0),#fff 70%) 100% 0,
+    radial-gradient(farthest-side at 0 50%,rgba(27,42,91,.14),transparent),
+    radial-gradient(farthest-side at 100% 50%,rgba(27,42,91,.14),transparent) 100% 0;
+    background-repeat:no-repeat;background-size:32px 100%,32px 100%,14px 100%,14px 100%;
+    background-attachment:local,local,scroll,scroll}
+  .lgcal{gap:2px}
+  .lgd{padding:4px 0;font-size:10px}
+}

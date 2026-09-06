@@ -10,7 +10,9 @@ import { splitHist, joinHist, vaultBody, sealFitted, VAULT_MAX_BYTES } from "./c
 const DB_NAME = "assetmanager", DB_VER = 2;
 export const EMPTY = () => ({ v: 3, seq: 1, assets: [], trades: [], hist: {}, snaps: [], set: {}, tomb: {}, ledger: emptyLedger() });
 /** 가계부 — 같은 봉투 안에 산다. 서버 스키마는 그대로 (봉투는 불투명 암호문). */
-export const emptyLedger = () => ({ settings: defaultSettings(), entries: [], recurring: [], events: [] });
+export const emptyLedger = () => ({ settings: defaultSettings(), entries: [], recurring: [], events: [],
+  /** 이번 기간에는 이 고정지출 규칙을 만들지 않는다는 표시 { "<ruleId>@<YYYY-MM>": ts } */
+  skipped: {} });
 const LEDGER_COLLS = ["entries", "recurring", "events"];
 
 function idb(){
@@ -79,6 +81,10 @@ export async function saveLocal(householdId, db){
     이게 없으면 오프라인에서 어느 가구의 데이터인지조차 알 수 없다. */
 export async function saveIdentity(me){ await kvSet("kv", "me", { ...me, cachedAt: Date.now() }); }
 export async function loadIdentity(){ return kvGet("kv", "me"); }
+
+/** 여러 가구에 속할 수 있다. 마지막으로 고른 가구를 기억한다. */
+export async function getActiveHousehold(){ return kvGet("kv", "hh"); }
+export async function setActiveHousehold(id){ return kvSet("kv", "hh", id); }
 export async function getMeta(householdId){ return (await kvGet("kv", "meta:" + householdId)) || {}; }
 export async function setMeta(householdId, patch){
   await kvSet("kv", "meta:" + householdId, { ...(await getMeta(householdId)), ...patch });
@@ -93,6 +99,7 @@ export function migrate(d){
   const L = out.ledger = { ...emptyLedger(), ...(d.ledger || {}) };
   L.settings = { ...defaultSettings(), ...(L.settings || {}) };
   for(const c of LEDGER_COLLS) if(!Array.isArray(L[c])) L[c] = [];
+  if(!L.skipped || typeof L.skipped !== "object") L.skipped = {};
   if((d.v || 1) < 2){
     const t = Date.now();
     out.assets.forEach(a => { if(a.cat === "적금" && a.mode === "RATE"){ a.mode = "INSTALLMENT"; a.monthly = a.monthly || 0; } if(!a.updatedAt) a.updatedAt = t; });
@@ -135,9 +142,15 @@ export function merge(local, remote){
   // 시세 이력·스냅샷은 합집합
   out.hist = { ...(remote.hist || {}) };
   for(const k in (local.hist || {})) out.hist[k] = { ...(out.hist[k] || {}), ...local.hist[k] };
-  const snapKey = s => s.ts;
-  const sm = new Map((remote.snaps || []).map(s => [snapKey(s), s]));
-  (local.snaps || []).forEach(s => sm.set(snapKey(s), s));
+  //  스냅샷은 하루 1건이다. 저장할 때(main.saveSnapshot)는 날짜로 중복을 걸렀는데
+  //  병합은 전체 타임스탬프로 걸러서, 기기 두 대가 같은 날 다른 시각에 저장하면 둘 다 남았다.
+  //  같은 날이면 나중 것 하나만 남긴다.
+  const snapDay = s => String(s.ts).slice(0, 10);
+  const sm = new Map();
+  for(const s of [...(remote.snaps || []), ...(local.snaps || [])]){
+    const d = snapDay(s), prev = sm.get(d);
+    if(!prev || String(s.ts) >= String(prev.ts)) sm.set(d, s);
+  }
   out.snaps = [...sm.values()].sort((a, b) => a.ts < b.ts ? -1 : 1);
   out.set = { ...(remote.set || {}), ...(local.set || {}) };
   // 가계부: 항목·규칙·이벤트는 id 기준 병합, 설정은 updatedAt이 최신인 쪽 (같으면 로컬)
@@ -151,6 +164,7 @@ export function merge(local, remote){
     out.ledger[coll] = [...m.values()].filter(x => !tomb[tk + x.id] || (x.updatedAt || 0) > tomb[tk + x.id]);
   }
   out.ledger.settings = (rL.settings && (rL.settings.updatedAt || 0) > ((lL.settings || {}).updatedAt || 0)) ? rL.settings : (lL.settings || rL.settings || defaultSettings());
+  out.ledger.skipped = { ...(rL.skipped || {}), ...(lL.skipped || {}) };   // 건너뛰기는 합집합 — 한쪽이 지웠으면 지운 것이다
   out.tomb = tomb;
   out.seq = Math.max(local.seq || 1, remote.seq || 1,
     ...out.assets.map(a => a.id || 0), ...out.trades.map(t => t.id || 0),

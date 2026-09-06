@@ -59,3 +59,23 @@ npm run dev       # wrangler dev --env dev  (Access 우회: DEV_BYPASS_EMAIL)
 ## 프로토타입 데이터 이전
 프로토타입의 localStorage(`familyAssets_v1`)가 같은 브라우저에 남아 있으면 첫 실행 때 자동으로 읽어 IndexedDB로 옮기고, 적금을 `INSTALLMENT`로 바꾸고, 인증키·프록시 설정을 제거한다 (`app/store.js migrate`).
 다른 브라우저라면 프로토타입의 [JSON 백업 내보내기] → 새 앱의 [JSON 불러오기].
+
+## 6. 사용량 제한 켜기 (v1.3.0, 선택)
+
+`/api/rtms` 는 공공데이터 키를 쓴다. 그 키에는 일일 한도가 있는데, Access를 통과한 사람이면
+누구나 지역·기간을 바꿔가며 반복 호출할 수 있었다. 한 사람이 하루치를 다 쓰면 나머지 가족은 조회를 못 한다.
+
+캐시에 없어 **실제로 외부로 나가는 요청만** 하루 900건까지 센다 (`worker/budget.js`).
+아래 한 줄을 D1 콘솔에서 실행하면 켜진다. 실행하지 않으면 제한 없이 동작하고,
+응답의 `budget.tracked` 가 `false` 로 온다.
+
+```sql
+CREATE TABLE IF NOT EXISTS api_budget (
+  day  TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  n    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, kind)
+);
+```
+
+날짜는 KST 기준이다 (Worker 는 UTC로 돌기 때문에 `core/date.todayKST()` 를 쓴다).

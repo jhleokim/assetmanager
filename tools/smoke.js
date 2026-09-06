@@ -43,7 +43,8 @@ const server = http.createServer(async (req, res) => {
     if(url.pathname === "/api/history") return send(200, { rows: [["2026-08-01", 70000], ["2026-08-15", 70500], ["2026-09-01", 71000]], cached: false });
     if(url.pathname === "/api/rtms") return send(200, { months: ["202609", "202608"], cachedMonths: 1, errors: [], totalDeals: 3,
       deals: [{ date: "2026-08-14", name: "송도더샵", dong: "송도동", area: 84.98, floor: "12", amount: 920e6, unit: 10826 }],
-      summary: { value: 925e6, n: 3, outliers: 0, unitMedian: 10880, unitMin: 10700, unitMax: 11000, lastDate: "2026-08-14", lastAmount: 920e6 }, msg: "" });
+      summary: { value: 925e6, n: 3, outliers: 0, unitMedian: 10880, unitMin: 10700, unitMax: 11000, lastDate: "2026-08-14", lastAmount: 920e6 }, msg: "",
+      budget: { used: 2, cap: 900, tracked: true } });
     return send(404, { error: "no" });
   }
   let p = join("app", url.pathname === "/" ? "index.html" : url.pathname);
@@ -185,8 +186,41 @@ try{
   check("고정지출 규칙 → 이달 항목 생성", /규칙/.test(await page.textContent("#lg-month tbody")));
   check("규칙 채우기 버튼은 채운 뒤 비활성", await page.$eval("#lgFill", b => b.disabled));
 
-  /* 설정 · 세후 토글 */
+  /* 지운 고정지출이 되살아나지 않는다 (회귀) */
+  const ruleRow = await page.$("#lg-month tbody tr:has(.badge) button[data-del]");
+  await ruleRow.click(); await page.waitForTimeout(300);
+  check("규칙 항목 삭제됨", !/규칙/.test(await page.textContent("#lg-month tbody")));
+  check("삭제 후에도 채우기는 비활성 (되살아나지 않는다)", await page.$eval("#lgFill", b => b.disabled));
+
+  /* 환불 표시 — 지출과 구별된다 (회귀) */
+  await lgAdd("식비", "외식", "-9,000", "카드 취소");
+  const refundRow = await page.evaluate(() => {
+    const tr = [...document.querySelectorAll("#lg-month tbody tr")].find(r => r.textContent.includes("카드 취소"));
+    return tr ? tr.textContent : "";
+  });
+  check("환불은 [환불] 표시와 + 부호로 보인다", /환불/.test(refundRow) && /\+9,000/.test(refundRow), refundRow);
+
+  /* 사용자별 */
+  await page.selectOption("#lq-cat", "식비"); await page.selectOption("#lq-sub", "마트");
+  await page.selectOption("#lq-own", "배우자");
+  await page.fill("#lq-amt", "11,000"); await page.fill("#lq-memo", "배우자 장보기"); await page.press("#lq-memo", "Enter");
+  await page.waitForTimeout(300);
+  check("사용자별 표에 배우자 집계", /배우자/.test(await page.textContent("#lg-month")));
+
+  /* 검색 필터 */
+  const beforeF = await page.$$eval("#lg-month tbody tr[data-id]", r => r.length);
+  await page.fill("#lf-kw", "배우자");
+  await page.waitForFunction(n => document.querySelectorAll("#lg-month tbody tr[data-id]").length < n, beforeF, { timeout: 5000 });
+  const afterF = await page.$$eval("#lg-month tbody tr[data-id]", r => r.length);
+  check("검색으로 목록이 좁혀진다", afterF === 1, beforeF + " → " + afterF);
+  check("CSV 내려받기 버튼", /CSV/.test(await page.textContent("#lg-month")));
+  await page.click("#lg-month .lgfilter button");           // 조건 지우기
+  await page.waitForTimeout(200);
+  check("조건 지우기로 복원", (await page.$$eval("#lg-month tbody tr[data-id]", r => r.length)) === beforeF);
+
+  /* 설정 · 세후 토글 · 백업 안내 */
   await page.click("#nav-set");
+  check("백업 안내가 뜬다 (한 번도 백업하지 않음)", /백업한 적이 없습니다/.test(await page.textContent("#backupMsg")));
   const before = await page.textContent("#hdTotal");
   await page.click("#setTax"); await page.waitForTimeout(200);
   check("세후 토글이 총자산을 바꾼다", (await page.textContent("#hdTotal")) !== before);
@@ -195,6 +229,7 @@ try{
   await page.reload({ waitUntil: "load" });
   await page.waitForFunction(() => document.querySelectorAll("#tblAssets tbody tr[data-id]").length > 10, null, { timeout: 15000 });
   check("재로드 후 잠금 화면 없이 복원 (IndexedDB의 CryptoKey)", await page.$eval("#lock", e => e.hidden));
+  check("마지막으로 보던 탭이 기억된다", await page.$eval("#nav-set", b => b.classList.contains("on")));
   check("재로드 후 XSS 페이로드 자산도 여전히 텍스트", await page.evaluate(() => window.__xss === undefined));
   await page.click("#nav-ledger"); await page.waitForSelector("#lq-amt", { timeout: 5000 });
   const lgAfter = await page.$$eval("#lg-month tbody tr[data-id]", r => r.length);
@@ -227,6 +262,29 @@ try{
                              putsBefore, { timeout: 20000 });
   check("다시 연결되면 오프라인 입력이 서버로 올라간다", state.puts.length > putsBefore,
         putsBefore + " → " + state.puts.length);
+
+  /* 좁은 화면 — 폰에서 본문이 가로로 넘치면 안 된다 (표 자체의 스크롤은 허용) */
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.click("#nav-ledger"); await page.waitForSelector("#lq-amt", { timeout: 5000 });
+  const m = await page.evaluate(() => {
+    const W = document.documentElement.clientWidth, bad = [];
+    for(const el of document.querySelectorAll("body *")){
+      const r = el.getBoundingClientRect();
+      if(r.width <= 0 || r.right <= W + 1) continue;
+      const p = el.parentElement, pr = p && p.getBoundingClientRect();
+      // 부모가 이미 넘치면 부모 탓. 부모는 멀쩡한데 자식이 넘치는 지점만 범인으로 본다.
+      if(pr && pr.right > W + 1) continue;
+      if(p && getComputedStyle(p).overflowX !== "visible") continue;   // 스크롤 컨테이너 안은 정상
+      bad.push((el.tagName + (el.id ? "#" + el.id : "") + (el.className ? "." + String(el.className).split(" ")[0] : "")) + "=" + Math.round(r.right));
+    }
+    return { bodyOverflow: document.documentElement.scrollWidth - W, bad: bad.slice(0, 6),
+      amtW: document.querySelector("#lq-amt").getBoundingClientRect().width,
+      rows: new Set([...document.querySelectorAll("#lg-month .qa .field")].map(f => Math.round(f.getBoundingClientRect().top))).size };
+  });
+  check("폰 너비에서 본문이 가로로 넘치지 않는다", m.bodyOverflow <= 1, m.bodyOverflow + "px 넘침 · 범인: " + (m.bad.join(", ") || "없음"));
+  check("입력칸이 화면에 맞게 줄어든다", m.amtW > 80 && m.amtW < 200, Math.round(m.amtW) + "px");
+  check("빠른 입력이 여러 줄로 쌓인다", m.rows >= 3, m.rows + "줄");
+  await page.setViewportSize({ width: 1280, height: 720 });
 
   check("페이지 오류 없음", errors.length === 0, errors.slice(0, 3).join(" | "));
 }catch(e){ check("예외 없이 완료", false, e.message); errors.forEach(x => console.log("   ", x)); }
