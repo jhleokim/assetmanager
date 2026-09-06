@@ -23,13 +23,14 @@ function findChrome(root){
 }
 
 /* ── 가짜 API ─────────────────────────────────────────────────────────── */
-const state = { version: 0, envelope: null, verifier: null, puts: [] };
+const state = { version: 0, envelope: null, verifier: null, puts: [], down: false };
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".json": "application/json" };
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
   const body = () => new Promise(r => { let s = ""; req.on("data", c => s += c); req.on("end", () => r(s ? JSON.parse(s) : null)); });
   if(url.pathname.startsWith("/api/")){
+    if(state.down){ res.writeHead(503, { "content-type": "application/json" }); res.end('{"error":"서버 점검"}'); return; }
     if(url.pathname === "/api/me") return send(200, { user: { id: "u1", email: "test@example.com", name: "test" },
       households: [{ id: "h1", name: "테스트 가족", role: "owner", kdfSalt: "c2FsdHNhbHRzYWx0c2FsdA==", verifier: state.verifier }] });
     if(url.pathname === "/api/vault" && req.method === "GET") return send(200, { version: state.version, envelope: state.envelope });
@@ -62,7 +63,8 @@ const browser = await chromium.launch({ executablePath: exe, headless: true });
 const page = await browser.newPage();
 const errors = [];
 page.on("pageerror", e => errors.push("pageerror: " + e.message));
-page.on("console", m => { if(m.type() === "error") errors.push("console: " + m.text()); });
+// 오프라인 테스트에서 일부러 죽인 서버의 503은 오류로 세지 않는다
+page.on("console", m => { if(m.type() === "error" && !(state.down && /503/.test(m.text()))) errors.push("console: " + m.text()); });
 page.on("dialog", d => d.accept());                 // 샘플 데이터 confirm → 수락
 
 try{
@@ -90,6 +92,10 @@ try{
   check("봉투에 금액 평문이 없다", !raw.includes("920000000") && !raw.includes("80000000"));
   check("봉투에 잠금 암호가 없다", !raw.includes("family-secret"));
   check("kdf 반복 600,000", put.envelope.kdf.iterations === 600000);
+  check("봉투가 gzip 압축된다 (v2)", put.envelope.v === 2 && put.envelope.zip === "gzip",
+        "v=" + put.envelope.v + " zip=" + put.envelope.zip);
+  check("봉투가 D1 한 칸 한도(2MB) 안", JSON.stringify(put.envelope).length < 1_800_000,
+        (JSON.stringify(put.envelope).length / 1e6).toFixed(3) + "MB");
 
   /* XSS: 자산명에 페이로드 */
   await page.click("#nav-assets");
@@ -117,6 +123,21 @@ try{
   await page.waitForFunction(() => /시세 갱신 완료/.test(document.querySelector("#status").textContent), null, { timeout: 10000 });
   check("시세 갱신 완료 + 실패 목록 표시", !(await page.$eval("#quoteErrs", e => e.hidden)));
   check("KOSPI 지수 카드", /2,800/.test(await page.textContent("#idxCards")));
+
+  /* 시세이력이 봉투 밖에 있는가 — D1 한 칸 한도 회귀 */
+  const idbDump = () => page.evaluate(() => new Promise(resolve => {
+    const rq = indexedDB.open("assetmanager");
+    rq.onsuccess = () => { const db = rq.result;
+      const t = db.transaction(["kv", "mkt"]);
+      const kv = t.objectStore("kv").get("db:h1"), mk = t.objectStore("mkt").get("h1");
+      t.oncomplete = () => resolve({ histKeys: Object.keys((kv.result || {}).hist || {}), mktKeys: Object.keys(mk.result || {}) }); };
+  }));
+  await page.waitForFunction(() => /동기화됨/.test(document.querySelector("#syncMsg").textContent), null, { timeout: 15000 });
+  const dump = await idbDump();
+  check("공개 시세는 봉투용 저장소에 없다", !dump.histKeys.some(k => /^(KR|US|IDX):/.test(k)), dump.histKeys.join(","));
+  check("공개 시세는 별도 저장소에 있다", dump.mktKeys.some(k => /^(KR|US|IDX):/.test(k)), dump.mktKeys.join(","));
+  check("부동산 이력은 봉투에 남는다", dump.histKeys.some(k => /^RE:/.test(k)), dump.histKeys.join(","));
+  check("설정에 금고 크기 표시", /서버 금고/.test(await page.textContent("#storeMsg")));
 
   /* 추이 */
   await page.click("#nav-trend"); await page.click("#btnTrend");
@@ -180,6 +201,32 @@ try{
   check("재로드 후 가계부 항목 복원 (봉투 v3 왕복)", lgAfter >= 6, lgAfter + "건");
   const rawL = JSON.stringify(state.puts.at(-1));
   check("봉투에 가계부 평문 없음", !rawL.includes("장보기") && !rawL.includes("청년적금"));
+
+  /* 오프라인 부팅 — 로컬 우선 앱은 서버 없이도 열려야 한다 */
+  state.down = true;
+  await page.reload({ waitUntil: "load" });
+  await page.waitForFunction(() => /오프라인/.test(document.querySelector("#status").textContent), null, { timeout: 20000 });
+  const offRows = await page.$$eval("#tblAssets tbody tr[data-id]", r => r.length);
+  check("서버가 죽어도 앱이 열리고 자산이 보인다", offRows > 10, offRows + "건");
+  check("오프라인 상태 표시", /오프라인/.test(await page.textContent("#barStore")));
+  check("오프라인에서 잠금 화면이 뜨지 않는다", await page.$eval("#lock", e => e.hidden));
+
+  await page.click("#nav-ledger"); await page.waitForSelector("#lq-amt", { timeout: 5000 });
+  await page.selectOption("#lq-cat", "식비"); await page.selectOption("#lq-sub", "마트");
+  await page.fill("#lq-amt", "7,000"); await page.fill("#lq-memo", "오프라인 입력"); await page.press("#lq-memo", "Enter");
+  await page.waitForTimeout(300);
+  check("오프라인에서 가계부 입력이 된다",
+        await page.evaluate(() => [...document.querySelectorAll("#lg-month td")].some(td => td.textContent === "오프라인 입력")));
+
+  const putsBefore = state.puts.length;
+  state.down = false;
+  await page.click("#nav-set");                      // [지금 동기화]는 설정 탭에 있다
+  await page.click("#btnSync");
+  await page.waitForFunction(n => /동기화됨/.test(document.querySelector("#syncMsg").textContent) &&
+                                 !/오프라인/.test(document.querySelector("#barStore").textContent),
+                             putsBefore, { timeout: 20000 });
+  check("다시 연결되면 오프라인 입력이 서버로 올라간다", state.puts.length > putsBefore,
+        putsBefore + " → " + state.puts.length);
 
   check("페이지 오류 없음", errors.length === 0, errors.slice(0, 3).join(" | "));
 }catch(e){ check("예외 없이 완료", false, e.message); errors.forEach(x => console.log("   ", x)); }

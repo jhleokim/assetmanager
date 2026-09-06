@@ -5,8 +5,9 @@
  *  - 동기화는 가구당 봉투 하나. 낙관적 버전 + id·updatedAt 기준 병합. */
 import { deriveKey, deriveKeyFor, seal, open, makeVerifier, checkPassphrase } from "./core/crypto.js";
 import { defaultSettings } from "./core/ledger.js";
+import { splitHist, joinHist, vaultBody, sealFitted, VAULT_MAX_BYTES } from "./core/vault.js";
 
-const DB_NAME = "assetmanager", DB_VER = 1;
+const DB_NAME = "assetmanager", DB_VER = 2;
 export const EMPTY = () => ({ v: 3, seq: 1, assets: [], trades: [], hist: {}, snaps: [], set: {}, tomb: {}, ledger: emptyLedger() });
 /** 가계부 — 같은 봉투 안에 산다. 서버 스키마는 그대로 (봉투는 불투명 암호문). */
 export const emptyLedger = () => ({ settings: defaultSettings(), entries: [], recurring: [], events: [] });
@@ -19,6 +20,8 @@ function idb(){
       const d = r.result;
       if(!d.objectStoreNames.contains("kv")) d.createObjectStore("kv");
       if(!d.objectStoreNames.contains("keys")) d.createObjectStore("keys");
+      // 공개 시세이력은 봉투 밖에 둔다 (core/vault.js) — 서버로 가지 않고 여기에만 쌓인다
+      if(!d.objectStoreNames.contains("mkt")) d.createObjectStore("mkt");
     };
     r.onsuccess = () => res(r.result);
     r.onerror = () => rej(r.error);
@@ -47,9 +50,16 @@ async function kvDel(store, k){
 }
 
 /* ── 로컬 ─────────────────────────────────────────────────────────────── */
+/** 개인 데이터(kv)와 공개 시세(mkt)를 따로 읽어 앱이 보는 하나의 db 로 합친다 */
 export async function loadLocal(householdId){
   const d = await kvGet("kv", "db:" + householdId);
-  if(d) return migrate(d);
+  if(d){
+    const mkt = (await kvGet("mkt", householdId)) || {};
+    // 옛 저장본은 db.hist 에 공개 시세가 섞여 있다. join 이 알아서 흡수하고,
+    // 다음 saveLocal 에서 갈라 저장되므로 별도 이전 절차가 필요 없다.
+    const { personal, market } = splitHist(d.hist);
+    return migrate({ ...d, hist: joinHist(personal, joinHist(market, mkt)) });
+  }
   // 프로토타입(localStorage) 데이터가 있으면 1회 이전
   try{
     const legacy = localStorage.getItem("familyAssets_v1");
@@ -58,9 +68,17 @@ export async function loadLocal(householdId){
   return null;
 }
 export async function saveLocal(householdId, db){
-  await kvSet("kv", "db:" + householdId, db);
-  await kvSet("kv", "meta:" + householdId, { savedAt: Date.now() });
+  const { personal, market } = splitHist(db.hist);
+  await kvSet("kv", "db:" + householdId, { ...db, hist: personal });
+  await kvSet("mkt", householdId, market);
+  await setMeta(householdId, { savedAt: Date.now() });
 }
+
+/* ── 신원 캐시 — 서버에 닿지 못해도 앱이 열리도록 ─────────────────────── */
+/*  kdfSalt 는 공개 정보이고 verifier 는 그 자체가 암호문이라 여기 둬도 안전하다.
+    이게 없으면 오프라인에서 어느 가구의 데이터인지조차 알 수 없다. */
+export async function saveIdentity(me){ await kvSet("kv", "me", { ...me, cachedAt: Date.now() }); }
+export async function loadIdentity(){ return kvGet("kv", "me"); }
 export async function getMeta(householdId){ return (await kvGet("kv", "meta:" + householdId)) || {}; }
 export async function setMeta(householdId, patch){
   await kvSet("kv", "meta:" + householdId, { ...(await getMeta(householdId)), ...patch });
@@ -142,35 +160,47 @@ export function merge(local, remote){
 }
 
 /**
- * 서버와 동기화. 반환: {db, version, pushed, pulled}
+ * 서버와 동기화. 반환: {db, version, pushed, pulled, bytes, pruned}
  *  1) 서버 봉투 가져와 복호화
  *  2) 로컬과 병합
- *  3) 병합 결과가 서버와 다르면 암호화해 올림 (409면 한 번 더 시도)
+ *  3) 봉투가 D1 한 칸 한도에 맞는지 실제로 재고, 넘으면 오래된 시세를 솎아 다시 잰다
+ *  4) 서버와 다르면 올림 (409면 다시 병합해 재시도)
+ *
+ *  공개 시세는 봉투에 넣지 않는다 (core/vault.vaultBody). 서버에서 다시 받을 수 있는 데이터가
+ *  한도를 잡아먹어 정작 복구 불가능한 가계부·자산이 안 올라가는 일을 막는다.
  */
-export async function sync({ api, householdId, key, kdfSalt, local }){
+export async function sync({ api, householdId, key, kdfSalt, local, today }){
   const remote = await api.vault.get(householdId);
   let base = remote.version, remoteDb = null;
-  if(remote.envelope){
-    remoteDb = migrate(await open(key, remote.envelope));
-  }
-  const merged = remoteDb ? merge(local, remoteDb) : local;
-  const changed = !remoteDb || JSON.stringify(strip(merged)) !== JSON.stringify(strip(remoteDb));
-  let pushed = false;
-  if(changed){
-    for(let attempt = 0; attempt < 2; attempt++){
-      const env = await seal(key, merged, { salt: kdfSalt });
-      const r = await api.vault.put(householdId, base, env);
+  if(remote.envelope) remoteDb = migrate(await open(key, remote.envelope));
+
+  let merged = remoteDb ? merge(local, remoteDb) : local;
+  const same = remoteDb && JSON.stringify(strip(merged)) === JSON.stringify(strip(remoteDb));
+  let pushed = false, bytes = 0, pruned = false;
+
+  if(!same){
+    const sealFn = body => seal(key, body, { salt: kdfSalt });
+    for(let attempt = 0; attempt < 3; attempt++){
+      const fit = await sealFitted(merged, sealFn, { today });
+      merged = fit.db; bytes = fit.bytes; pruned = pruned || fit.pruned;
+      if(fit.over)
+        throw new Error("금고가 한도(" + Math.round(VAULT_MAX_BYTES / 1e6 * 10) / 10 + "MB)를 넘어 올리지 못했습니다 — 현재 "
+          + (bytes / 1e6).toFixed(2) + "MB. 로컬 데이터는 그대로입니다. [JSON 백업]으로 내려받은 뒤 오래된 기록을 정리하세요.");
+
+      const r = await api.vault.put(householdId, base, fit.env);
       if(r.status === 200){ base = r.version; pushed = true; break; }
       if(r.status === 409){
         const again = await api.vault.get(householdId);
         base = again.version;
-        if(again.envelope){ const rd = migrate(await open(key, again.envelope)); Object.assign(merged, merge(merged, rd)); }
+        if(again.envelope) merged = merge(merged, migrate(await open(key, again.envelope)));
         continue;
       }
       throw new Error(r.error || "동기화 실패");
     }
   }
-  await setMeta(householdId, { syncedAt: Date.now(), version: base });
-  return { db: merged, version: base, pushed, pulled: !!remoteDb };
+  await setMeta(householdId, { syncedAt: Date.now(), version: base, bytes: bytes || undefined });
+  return { db: merged, version: base, pushed, pulled: !!remoteDb, bytes, pruned };
 }
-const strip = d => ({ a: d.assets, t: d.trades, h: d.hist, s: d.snaps, set: d.set, tomb: d.tomb, l: d.ledger });
+/** 서버에 올릴 내용이 실제로 달라졌는지 — 공개 시세 차이로 헛푸시하지 않는다 */
+const strip = d => { const v = vaultBody(d);
+  return { a: v.assets, t: v.trades, h: v.hist, s: v.snaps, set: v.set, tomb: v.tomb, l: v.ledger }; };

@@ -13,6 +13,7 @@ import * as Store from "./store.js";
 import { api } from "./api.js";
 import { VERSION } from "./version.js";
 import { initLedger, renderLedger } from "./ledger.js";
+import { vaultStatus, VAULT_MAX_BYTES } from "./core/vault.js";
 
 const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
@@ -24,7 +25,8 @@ const S = {
   quotes: {}, quoteAt: {}, fx: { USD: 1380 }, idx: {}, quoteErrs: {},
   rows: [], tot: null, links: new Map(),
   sel: { asset: null, cat: null, re: null }, sort: { f: null, dir: 1 },
-  deals: [], reSummary: null, online: true, syncing: false, dirty: false
+  deals: [], reSummary: null, online: true, syncing: false, dirty: false,
+  offline: false, pendingVerifier: null, vaultBytes: 0
 };
 const ctx = () => ({ quotes: S.quotes, fx: S.fx, ref: todayISO(), taxRate: S.db.set.afterTax ? TAX_INTEREST : 0 });
 const status = m => { $("#status").textContent = m; };
@@ -46,24 +48,54 @@ async function save({ syncNow = false } = {}){
 }
 async function syncUp(){
   if(!S.key || S.syncing) return;
+  if(S.offline && !(await goOnline())){ syncMsg("오프라인 — 이 기기에만 저장됩니다", true); paintStore(); return; }
   S.syncing = true; syncMsg("동기화 중…");
   try{
-    const r = await Store.sync({ api, householdId: S.hh.id, key: S.key, kdfSalt: S.hh.kdfSalt, local: S.db });
-    S.db = r.db; S.dirty = false;
+    const r = await Store.sync({ api, householdId: S.hh.id, key: S.key, kdfSalt: S.hh.kdfSalt,
+                                 local: S.db, today: todayISO() });
+    S.db = r.db; S.dirty = false; S.vaultBytes = r.bytes || S.vaultBytes;
     await Store.saveLocal(S.hh.id, S.db);
-    syncMsg("동기화됨 v" + r.version + (r.pulled ? " · 병합" : ""), false);
-    if(r.pulled) renderAll();
-  }catch(e){ syncMsg("동기화 실패: " + e.message, true); }
+    syncMsg("동기화됨 v" + r.version + (r.pulled ? " · 병합" : "") + (r.pruned ? " · 오래된 시세 정리" : ""), false);
+    if(r.pulled || r.pruned) renderAll();
+  }catch(e){
+    syncMsg("동기화 실패: " + e.message, true);
+    if(!navigator.onLine) S.offline = true;
+  }
   S.syncing = false; paintStore();
+}
+/** 서버에 다시 닿는지 확인하고, 닿으면 오프라인 동안 밀린 일을 처리한다 */
+async function goOnline(){
+  if(!S.offline) return true;
+  try{
+    const me = await api.me();
+    S.me = me.user;
+    S.hh = me.households.find(h => h.id === S.hh.id) || me.households[0];
+    S.offline = false;
+    if(S.pendingVerifier){                      // 오프라인에서 처음 정한 잠금 암호를 이제 등록한다
+      await api.household.setVerifier(S.hh.id, S.pendingVerifier);
+      S.hh.verifier = S.pendingVerifier; S.pendingVerifier = null;
+    }
+    await Store.saveIdentity({ user: S.me, households: me.households.map(h => h.id === S.hh.id ? S.hh : h) });
+    return true;
+  }catch{ return false; }
 }
 function syncMsg(m, err){ const n = $("#syncMsg"); n.textContent = m; n.className = "sync" + (err ? " err" : ""); }
 async function paintStore(){
   const meta = await Store.getMeta(S.hh.id);
+  if(!S.vaultBytes && meta.bytes) S.vaultBytes = meta.bytes;
   const t = meta.syncedAt ? new Date(meta.syncedAt).toLocaleString("ko-KR") : "아직 없음";
-  $("#barStore").textContent = (S.dirty ? "● 미동기화" : "✓ 동기화") + " · 로컬 IndexedDB";
+  $("#barStore").textContent = (S.offline ? "⚠ 오프라인" : S.dirty ? "● 미동기화" : "✓ 동기화") + " · 로컬 IndexedDB";
+  const vs = vaultStatus(S.vaultBytes);
+  const cap = (VAULT_MAX_BYTES / 1e6).toFixed(1) + "MB";
   replace($("#storeMsg"),
     "이 기기 IndexedDB에 원본 보관 · 서버에는 암호문만 · 마지막 동기화 ", h("b", null, t),
-    " · 자산 " + S.db.assets.length + "건 · 거래 " + S.db.trades.length + "건 · 스냅샷 " + S.db.snaps.length + "건 · 가계부 " + S.db.ledger.entries.length + "건");
+    " · 자산 " + S.db.assets.length + "건 · 거래 " + S.db.trades.length + "건 · 스냅샷 " + S.db.snaps.length +
+    "건 · 가계부 " + S.db.ledger.entries.length + "건",
+    h("br"),
+    "서버 금고 ", h("b", { class: vs.level === "ok" ? "" : "neg" },
+      S.vaultBytes ? (S.vaultBytes / 1e6).toFixed(2) + "MB / " + cap : "아직 측정 전"),
+    vs.level === "warn" ? " ⚠ 한도에 가까워지고 있습니다" : vs.level === "over" ? " ⚠ 한도를 넘었습니다" : "",
+    " · 주식·지수 시세이력은 금고에 넣지 않습니다 (서버에서 다시 받을 수 있는 공개 데이터)");
 }
 
 /* ── 렌더 공통 ────────────────────────────────────────────────────────── */
@@ -732,6 +764,7 @@ function bind(){
   $("#mask").addEventListener("click", e => { if(e.target.id === "mask") closeModal(); });
   document.addEventListener("keydown", e => { if(e.key === "Escape" && $("#mask").classList.contains("on")) closeModal(); });
   window.addEventListener("online", () => { S.online = true; syncUp(); });
+  window.addEventListener("offline", () => { S.online = false; S.offline = true; paintStore(); });
   window.addEventListener("beforeunload", e => { if(S.dirty && S.syncing) e.preventDefault(); });
 }
 function boot2(){ renderQuickAdd(); renderSettings(); renderAll(); showTab(S.db.set.tab || "dash"); }
@@ -752,7 +785,13 @@ function askPassphrase({ first }){
       $("#lockGo").disabled = true; $("#lockErr").textContent = "키 생성 중 (600,000회 반복)…";
       try{
         const key = await Store.unlock(S.hh.id, pw, { kdfSalt: S.hh.kdfSalt, verifier: S.hh.verifier });
-        if(first){ const v = await Store.newVerifier(key, S.hh.kdfSalt); await api.household.setVerifier(S.hh.id, v); S.hh.verifier = v; }
+        if(first){
+          const v = await Store.newVerifier(key, S.hh.kdfSalt);
+          S.hh.verifier = v;
+          // 오프라인이면 등록을 미뤘다가 다시 연결될 때 올린다
+          if(S.offline) S.pendingVerifier = v;
+          else await api.household.setVerifier(S.hh.id, v);
+        }
         L.hidden = true; res(key);
       }catch(e){ $("#lockErr").textContent = e.message; $("#lockGo").disabled = false; }
     };
@@ -764,10 +803,20 @@ function askPassphrase({ first }){
 /* ── 부팅 ─────────────────────────────────────────────────────────────── */
 async function boot(){
   status("로그인 확인 중…");
+  let me = null;
   try{
-    const me = await api.me();
-    S.me = me.user; S.hh = me.households[0];
-  }catch(e){ status("서버 연결 실패: " + e.message + " — 로그인(Access)이 필요합니다"); return; }
+    me = await api.me();
+    await Store.saveIdentity(me);
+  }catch(e){
+    // 로컬 우선 앱이다. 서버에 못 닿아도 이 기기에 원본이 있으면 열려야 한다.
+    me = await Store.loadIdentity();
+    if(!me){
+      status("서버에 연결할 수 없습니다 (" + e.message + "). 이 기기에 저장된 정보가 없어 처음 한 번은 온라인 상태여야 합니다.");
+      return;
+    }
+    S.offline = true;
+  }
+  S.me = me.user; S.hh = me.households[0];
 
   S.key = await Store.storedKey(S.hh.id);
   if(!S.key) S.key = await askPassphrase({ first: !S.hh.verifier });
@@ -779,9 +828,15 @@ async function boot(){
     if(a.cls === "부동산" && a.value) S.quotes[k] = +a.value;
     else { const ks = Object.keys(S.db.hist[k] || {}).sort(); if(ks.length){ S.quotes[k] = S.db.hist[k][ks.at(-1)]; S.quoteAt[k] = ks.at(-1); } } });
   bind(); boot2();
+  if(S.offline){
+    syncMsg("오프라인 — 이 기기에만 저장됩니다", true);
+    status("오프라인 모드 — 입력한 내용은 이 기기에 저장되고, 다시 연결되면 자동으로 올라갑니다");
+    return;
+  }
   status("준비 완료 — 서버 봉투와 동기화 중…");
   await syncUp();
-  if(!S.db.assets.length && confirm("등록된 자산이 없습니다.\n\n구조를 살펴볼 수 있는 샘플 데이터를 넣을까요? (설정에서 언제든 전체 삭제)")) await loadSample();
+  if(!S.db.assets.length && !S.db.ledger.entries.length &&
+     confirm("등록된 자산이 없습니다.\n\n구조를 살펴볼 수 있는 샘플 데이터를 넣을까요? (설정에서 언제든 전체 삭제)")) await loadSample();
   status("준비 완료 — [시세 갱신]을 눌러보세요");
 }
 boot();

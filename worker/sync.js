@@ -1,9 +1,15 @@
 /** 사용자·가구 부트스트랩과 암호문 봉투 동기화.
  *  서버는 봉투 내용을 열 수 없다. 여기서 하는 일은 "누가 어느 가구의 봉투를 읽고 쓸 수 있는가" 뿐이다. */
 
+import { VAULT_MAX_BYTES, D1_MAX_BYTES } from "../core/vault.js";
+
 const now = () => Math.floor(Date.now() / 1000);
 const uid = () => crypto.randomUUID();
-const MAX_ENVELOPE_BYTES = 8 * 1024 * 1024;     // D1 행 한도(약 1MB×N)보다 앞서 앱 차원에서 제한
+/*  D1의 한 칸(문자열/BLOB/행) 한도는 2,000,000 바이트다.
+    예전 값(8MB)은 이 한도보다 커서, 넘긴 봉투를 여기서 통과시키고 D1이 거부하게 만들었다.
+    그러면 클라이언트는 원인 모를 실패만 보고 서버 백업이 조용히 멈춘다.
+    클라이언트도 같은 상수(core/vault.js)로 미리 재고 솎는다. */
+const MAX_ENVELOPE_BYTES = VAULT_MAX_BYTES;
 
 export async function ensureUser(db, email){
   const e = String(email).toLowerCase();
@@ -66,7 +72,9 @@ export async function putVault(db, householdId, userId, { baseVersion, envelope 
   if(!envelope || typeof envelope !== "object" || !envelope.ct || !envelope.iv || !envelope.kdf)
     return { status: 400, error: "봉투 형식 오류" };
   const s = JSON.stringify(envelope);
-  if(s.length > MAX_ENVELOPE_BYTES) return { status: 413, error: "봉투가 너무 큽니다" };
+  if(s.length > MAX_ENVELOPE_BYTES)
+    return { status: 413, error: "금고가 한도를 넘었습니다 (" + (s.length / 1e6).toFixed(2) + "MB / "
+      + (MAX_ENVELOPE_BYTES / 1e6).toFixed(1) + "MB, D1 한 칸 한도 " + (D1_MAX_BYTES / 1e6).toFixed(0) + "MB)" };
 
   const cur = await db.prepare("SELECT version FROM vaults WHERE household_id = ?").bind(householdId).first();
   const curV = cur ? cur.version : 0;
