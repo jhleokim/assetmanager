@@ -43,8 +43,7 @@ const server = http.createServer(async (req, res) => {
     if(url.pathname === "/api/history") return send(200, { rows: [["2026-08-01", 70000], ["2026-08-15", 70500], ["2026-09-01", 71000]], cached: false });
     if(url.pathname === "/api/rtms") return send(200, { months: ["202609", "202608"], cachedMonths: 1, errors: [], totalDeals: 3,
       deals: [{ date: "2026-08-14", name: "송도더샵", dong: "송도동", area: 84.98, floor: "12", amount: 920e6, unit: 10826 }],
-      summary: { value: 925e6, n: 3, outliers: 0, unitMedian: 10880, unitMin: 10700, unitMax: 11000, lastDate: "2026-08-14", lastAmount: 920e6 }, msg: "",
-      budget: { used: 2, cap: 900, tracked: true } });
+      summary: { value: 925e6, n: 3, outliers: 0, unitMedian: 10880, unitMin: 10700, unitMax: 11000, lastDate: "2026-08-14", lastAmount: 920e6 }, msg: "" });
     return send(404, { error: "no" });
   }
   let p = join("app", url.pathname === "/" ? "index.html" : url.pathname);
