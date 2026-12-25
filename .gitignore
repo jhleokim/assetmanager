@@ -3,3 +3,4 @@ node_modules/
 *.log
 app/core/
 .wrangler/
+__pycache__/
