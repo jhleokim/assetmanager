@@ -122,7 +122,8 @@ export function migrate(d){
  *     그 기기에서 새로 넣는 항목이 전부 id NaN 한 건으로 뭉개진다. 화면도 Number(dataset.id) 로 찾는다.
  *   - 2^52 보다 작아 정수 연산이 정확하고, 옛 화면이 그 뒤로 번호를 이어 붙일 자리도 남는다.
  *   - 나중에 만든 것이 더 크다. 가계부의 '같은 날이면 나중에 넣은 것이 위' 정렬이 그대로 맞는다.
- *   - 2^49 아래는 옛 순번과 가져오기 도구(tools/import_dieona.py)의 자리다. 시계가 틀린 기기도 거기 내려가지 않는다. */
+ *   - 2^49 아래는 옛 순번, 고정지출 채우기(core/ledger.js stampRecurring), 가져오기 도구(tools/import_dieona.py)의
+ *     자리다. 시계가 틀린 기기도 거기 내려가지 않는다. */
 const ID_EPOCH = Date.UTC(2020, 0, 1);
 let lastId = 0;
 export function newId(now = Date.now()){

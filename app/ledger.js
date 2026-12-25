@@ -219,7 +219,7 @@ function renderMonth(){
   $("#lgPrev").addEventListener("click", () => { V.key = LG.shiftPeriod(V.key, -1); renderLedger(); });
   $("#lgNext").addEventListener("click", () => { V.key = LG.shiftPeriod(V.key, 1); renderLedger(); });
   if($("#lgToday")) $("#lgToday").addEventListener("click", () => { V.key = LG.periodKey(today(), st().startDay); renderLedger(); });
-  $("#lgFill").addEventListener("click", () => { pending.forEach(e => { e.id = X.nextId(); X.touch(e); L().entries.push(e); }); X.save(); renderLedger(); X.status("고정지출 " + pending.length + "건 생성"); });
+  $("#lgFill").addEventListener("click", () => { pending.forEach(e => L().entries.push(LG.stampRecurring(e, V.key, L(), X.S.db.tomb))); X.save(); renderLedger(); X.status("고정지출 " + pending.length + "건 생성"); });
 }
 /** 검색·필터 줄. 조건은 화면 상태(V.filter)라 저장하지 않는다. */
 function filterRow(all, shown, filteredExpense){

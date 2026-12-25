@@ -248,7 +248,7 @@ export function recurringDate(rule, period, startDay = 1){
 export const skipKey = (ruleId, periodKey) => ruleId + "@" + periodKey;
 
 /**
- * 기간에 아직 만들지 않은 고정지출 항목을 만든다 (id 없음 — 호출자가 부여). 규칙당 기간당 1건.
+ * 기간에 아직 만들지 않은 고정지출 항목을 만든다 (id 없음 — 넣을 때 stampRecurring). 규칙당 기간당 1건.
  * 이미 만든 것뿐 아니라 사용자가 지운 것도 다시 만들지 않는다 — 지웠는데 되살아나면
  * [고정지출 채우기]를 누를 때마다 같은 항목이 계속 생긴다.
  */
@@ -263,6 +263,37 @@ export function expandRecurring(rules, key, settings, entries, skipped = {}){
     if(!validate(e, settings).length) out.push(e);
   }
   return out;
+}
+
+/** 문자열 → 0 이상 2^47 미만의 정수 (cyrb53). 암호용이 아니라 어느 기기에서나 같은 값이 나오면 된다.
+ *  그러므로 식을 바꾸면 안 된다 — 버전이 다른 두 기기가 같은 달을 채웠을 때 id 가 어긋난다. */
+function hash47(s){
+  let a = 0xdeadbeef, b = 0x41c6ce57;
+  for(let i = 0; i < s.length; i++){
+    const c = s.charCodeAt(i);
+    a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677);
+  }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return (b >>> 17) * 2 ** 32 + (a >>> 0);
+}
+/**
+ * 규칙이 만든 항목에 id 와 updatedAt 을 매긴다. 두 기기가 서로 모른 채 같은 달을 채워도 병합하면 한 건이어야 한다.
+ *
+ *  id = 2^47 + 해시(규칙@기간). 옛 순번·가져오기(2^33 아래, 2^48~2^49)와 store.newId(2^49 부터)의 자리와 겹치지 않는다.
+ *    그 id 가 이미 있거나(채운 뒤 날짜를 다른 달로 옮겼다) 지운 것이면(묘비) 다음 자리를 쓴다. 이것도 기기마다 같다.
+ *  updatedAt 은 지금 시각이 아니라 규칙과 설정의 버전이다. 1/1000 로 줄여 사람이 손댄 시각보다 언제나 앞서게 한다.
+ *    지금 시각을 쓰면, 아직 모르는 기기에서 나중에 누른 [채우기]가 먼저 채워 고친 금액을 덮고 지운 것을 되살린다.
+ *    상수로 두면, 규칙이 다른 두 기기의 항목이 우열 없이 비겨 기기마다 다른 금액으로 갈린다.
+ */
+export function stampRecurring(e, key, { recurring, settings, entries }, tomb = {}){
+  const rule = recurring.find(r => r.id === e.rule) || {}, used = new Set(entries.map(x => x.id));
+  for(let n = 0; ; n++){
+    e.id = 2 ** 47 + hash47(skipKey(e.rule, key) + (n ? "#" + n : ""));
+    if(!used.has(e.id) && !tomb["ledger.entries:" + e.id]) break;
+  }
+  e.updatedAt = ((rule.updatedAt || 0) + (settings.updatedAt || 0)) / 1000;
+  return e;
 }
 
 /* ── 조회 ─────────────────────────────────────────────────────────────── */

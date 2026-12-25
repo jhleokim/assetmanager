@@ -323,6 +323,21 @@ try{
   const both = ["PC-1", "PC-2", "PC-3", "폰-1", "폰-2", "폰-3"], m1 = await memosOf(page), m2 = await memosOf(page2);
   check("두 기기가 각자 추가한 6건이 양쪽에 모두 있다", both.every(m => m1.includes(m) && m2.includes(m)),
         "PC " + both.filter(m => m1.includes(m)).join(",") + " / 폰 " + both.filter(m => m2.includes(m)).join(","));
+
+  /* 두 기기가 같은 달 [고정지출 채우기]를 각자 눌러도 한 건이고, 먼저 채워 고친 금액이 남는다 (회귀) */
+  await page.click("#lgNext"); await page2.click("#lgNext");
+  await page2.context().setOffline(true);                       // 폰은 PC 가 채운 것을 아직 모른다
+  const pend = [await page.textContent("#lgFill"), await page2.textContent("#lgFill")];
+  await page.click("#lgFill"); await page.focus("#lg-month tbody tr[data-id]"); await page.keyboard.press("Enter");
+  await page.fill("#le-amt", "162,000"); await page.click("#leSave");
+  await syncNow(page);
+  await page2.click("#lgFill"); await page2.context().setOffline(false);
+  await syncNow(page2); await syncNow(page);
+  await page.click("#nav-ledger"); await page2.click("#nav-ledger");
+  const ruleRows = p => p.$$eval("#lg-month tbody tr[data-id]", r => r.filter(x => /규칙/.test(x.textContent)).map(x => x.children[4].textContent).join(","));
+  const fills = [await ruleRows(page), await ruleRows(page2)];
+  check("두 기기가 같은 달 고정지출을 각자 채워도 한 건이고 고친 금액이 남는다", pend.every(t => /1건 미기입/.test(t)) && fills.every(t => t === "−162,000"), pend.join(" / ") + " → " + fills.join(" / "));
+  await page.click("#lgPrev");
   await page2.context().close();
 
   /* 느린 업로드 중에 입력한 항목이 동기화가 끝난 뒤에도 남고, 스스로 다시 올라간다 (회귀) */

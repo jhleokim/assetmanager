@@ -45,6 +45,8 @@ db.ledger = {
 - `kind` 와 `fund` 는 대분류에서 자동으로 정해진다 (`fromCat`). 사용자는 종류를 따로 고르지 않는다.
 - 병합(`store.merge`)은 id + updatedAt, 삭제는 `tomb["ledger.entries:ID"]`. 설정은 updatedAt이 최신인 쪽.
 - 새 항목의 `id` 는 `store.newId()` — 시각과 난수로 만든 정수라 기기끼리 겹치지 않는다. v1.3.1 까지 쓰던 순번(1, 2, 3…)도 그대로 읽는다.
+- [고정지출 채우기]가 만든 항목만 `id` 를 규칙과 기간으로 정한다 (`stampRecurring`). 두 기기가 같은 달을 따로 채워도 병합하면 한 건이다.
+  `updatedAt` 은 사람이 고치기 전까지 실제 시각보다 훨씬 작은 값이라, 먼저 채워 고치거나 지운 것을 나중 기기의 채우기가 덮지 않는다.
 - `budgets` 의 `_income/_saving/_expense` 는 템플릿의 "목표 관리" 세 값.
 
 ## 3. 템플릿 → 앱 대응

@@ -6,7 +6,7 @@ import { merge, migrate, newId, applySync, reuseImportedIds, claimVerifier, newV
 import { sample } from "./sample.js";
 import { resolveLoanLinks } from "./core/aggregate.js";
 import { quantityAt } from "./core/timeseries.js";
-import { expandRecurring, skipKey } from "./core/ledger.js";
+import { expandRecurring, stampRecurring, skipKey } from "./core/ledger.js";
 import { pruneSeries, pruneSnaps } from "./core/vault.js";
 import { deriveKey, seal, open } from "./core/crypto.js";
 
@@ -192,6 +192,71 @@ describe("새 항목 id — 두 기기가 따로 만들어도 겹치지 않는�
     assert.equal(quantityAt(by("삼성전자"), "2025-04-01", out.trades).qty, 60, "거래 3건이 그 자산에 붙어 있다");
     assert.deepEqual(expandRecurring(out.ledger.recurring, "2026-12", out.ledger.settings, out.ledger.entries, out.ledger.skipped), [],
       "이미 만든 규칙·건너뛴 옛 규칙을 다시 만들지 않는다");
+  });
+});
+
+describe("고정지출 채우기 — 두 기기가 같은 달을 따로 채워도 한 건이다 (회귀)", () => {
+  const T = Date.UTC(2026, 11, 1), KEY = "2026-12";
+  const rule = (id, name, amount, updatedAt = T) => ({ id, name, amount, cat: "고정지출", sub: "주거비", day: 5, method: "", active: true, updatedAt });
+  const RULES = [rule(1, "관리비", 150000), rule(2, "보험", 90000), rule(newId(), "통신비", 60000)];
+  const wire = d => migrate(JSON.parse(JSON.stringify(d)));
+  const device = (o = {}) => wire(base({ ledger: { ...emptyLedger(), recurring: RULES, ...o } }));
+  /** app/ledger.js 의 [고정지출 채우기]와 같은 순서 */
+  const fill = (db, key = KEY) => { const L = db.ledger, made = expandRecurring(L.recurring, key, L.settings, L.entries, L.skipped);
+    made.forEach(e => L.entries.push(stampRecurring(e, key, L, db.tomb))); return made; };
+  const edit = (e, patch, t) => Object.assign(e, patch, { updatedAt: t });
+  const del = (db, e, t) => { db.tomb["ledger.entries:" + e.id] = t; db.ledger.entries = db.ledger.entries.filter(x => x.id !== e.id); };
+  const show = db => db.ledger.entries.map(e => e.date.slice(0, 7) + " " + e.memo + " " + e.amount).sort();
+  /** 양쪽에서 병합한 결과가 같아야 한다. 다르면 두 기기가 다른 금액을 보이면서 서로 계속 덮어 올린다 */
+  const both = (a, b) => { const x = merge(a, wire(b)), y = merge(b, wire(a)); assert.deepEqual(show(x), show(y)); return x; };
+
+  test("각자 채우고 동기화하면 규칙마다 한 건", () => {
+    const a = device(), b = device();
+    assert.equal(fill(a).length, 3); fill(b);
+    const out = both(a, b);
+    assert.deepEqual(show(out), ["2026-12 관리비 150000", "2026-12 보험 90000", "2026-12 통신비 60000"]);
+    assert.equal(fill(out).length, 0);
+  });
+  test("먼저 채우고 고친 금액·날짜를, 아직 모르는 기기에서 나중에 누른 채우기가 덮지 않는다", () => {
+    const a = device(), b = device();
+    fill(a); edit(a.ledger.entries[0], { amount: 162000 }, T + 1000); edit(a.ledger.entries[1], { date: "2027-01-02" }, T + 1000);
+    fill(b);
+    assert.deepEqual(show(both(a, b)), ["2026-12 관리비 162000", "2026-12 통신비 60000", "2027-01 보험 90000"]);
+  });
+  test("지운 항목을, 아직 모르는 기기의 채우기가 되살리지 않는다", () => {
+    const a = device(), b = device();
+    fill(a); del(a, a.ledger.entries[0], T + 1000);
+    fill(b);
+    assert.deepEqual(show(both(a, b)), ["2026-12 보험 90000", "2026-12 통신비 60000"]);
+  });
+  test("지운 것을 다시 채우면 살아 있고, 두 기기가 다시 채워도 한 건이다", () => {
+    const a = device(), late = device();
+    fill(a); del(a, a.ledger.entries[0], Date.now() + 9e5);        // 시계가 빠른 기기가 지웠어도 다시 채운 것이 사라지지 않는다
+    const b = wire(a);
+    assert.equal(fill(a).length, 1); assert.equal(fill(b).length, 1); fill(late);
+    const out = both(both(a, b), late);
+    assert.deepEqual(show(out), ["2026-12 관리비 150000", "2026-12 보험 90000", "2026-12 통신비 60000"]);
+  });
+  test("다른 달로 옮긴 뒤 그 달을 다시 채워도 옮긴 것이 남는다", () => {
+    const a = device();
+    fill(a); edit(a.ledger.entries[0], { date: "2027-01-02" }, T + 1000);
+    const b = wire(a);
+    assert.equal(fill(a).length, 1); fill(b);
+    assert.deepEqual(show(both(a, b)).filter(x => x.includes("관리비")), ["2026-12 관리비 150000", "2027-01 관리비 150000"]);
+  });
+  test("두 기기의 규칙이 다르면 최신 규칙의 금액으로 모인다", () => {
+    const a = device(), b = device({ recurring: [rule(1, "관리비", 160000, T + 500), RULES[1], RULES[2]] });
+    fill(a); fill(b);
+    assert.deepEqual(show(both(a, b)), ["2026-12 관리비 160000", "2026-12 보험 90000", "2026-12 통신비 60000"]);
+  });
+  test("옛 화면이 순번 id 로 채워 둔 달은 그대로 두고, 옛 화면도 번호를 이어 붙일 수 있다", () => {
+    const old = expandRecurring(RULES, KEY, emptyLedger().settings, []).map((e, i) => ({ ...e, id: 57 + i, updatedAt: T }));
+    const a = device({ entries: old });
+    assert.equal(fill(a).length, 0);
+    assert.equal(fill(a, "2027-01").length, 3);
+    const out = both(a, device({ entries: old }));
+    assert.equal(out.ledger.entries.length, 6);
+    assert.ok(Number.isSafeInteger(out.seq) && out.ledger.entries.every(e => e.id < out.seq));
   });
 });
 

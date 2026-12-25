@@ -1,11 +1,12 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { defaultSettings, periodKey, periodOf, shiftPeriod, normStartDay, yearPeriods, validate, fromCat,
-         summarize, budgetStatus, fundBalance, fundStatus, annual, recurringDate, expandRecurring, skipKey,
+         summarize, budgetStatus, fundBalance, fundStatus, annual, recurringDate, expandRecurring, stampRecurring, skipKey,
          filterEntries, toCsv, CSV_COLUMNS, FUND_CAT, FUND_SUB } from "./ledger.js";
 
 const ST = defaultSettings();
 let seq = 1;
+const yearRange = (from, n) => Array.from({ length: n }, (_, i) => from + i);
 const E = (date, cat, sub, amount, extra = {}) => fromCat(ST, { id: seq++, date, cat, sub, amount, ...extra });
 
 describe("회계월 — 시작일 기준 기간", () => {
@@ -220,6 +221,40 @@ describe("고정지출 건너뛰기 (회귀)", () => {
     assert.equal(expandRecurring(rules, "2026-02", ST, [], skipped).length, 1, "다음 달은 정상 생성");
   });
   test("skipKey 형식", () => assert.equal(skipKey(7, "2026-01"), "7@2026-01"));
+});
+
+describe("고정지출 채우기 — 규칙과 기간으로 정한 id", () => {
+  const stamp = (rule, key, entries = [], tomb = {}) =>
+    stampRecurring({ rule }, key, { recurring: [{ id: rule, updatedAt: 1766620800123 }], settings: { ...ST, updatedAt: 1000 }, entries }, tomb);
+
+  test("같은 규칙·기간이면 어느 기기에서나 같은 id 다", () => {
+    // 값이 바뀌면 버전이 다른 두 기기가 같은 달을 채웠을 때 두 건이 된다. 식을 고쳐서 맞추지 말 것
+    assert.equal(stamp(1, "2026-12").id, 233214080971353);
+    assert.notEqual(stamp(1, "2027-01").id, stamp(1, "2026-12").id);
+    assert.notEqual(stamp(2, "2026-12").id, stamp(1, "2026-12").id);
+  });
+  test("옛 순번·가져오기·newId 의 자리와 겹치지 않고, 규칙 200개 × 50년에서 서로 다르다", () => {
+    const seen = new Set();
+    for(let r = 1; r <= 200; r++) for(const y of yearRange(2020, 50)) for(let m = 1; m <= 12; m++){
+      const { id } = stamp(r, y + "-" + String(m).padStart(2, "0"));
+      assert.ok(Number.isSafeInteger(id) && id >= 2 ** 47 && id < 2 ** 48, String(id));
+      seen.add(id);
+    }
+    assert.equal(seen.size, 200 * 50 * 12);
+  });
+  test("쓰고 있거나 지운 id 면 다음 자리로 넘어가고, 그것도 기기마다 같다", () => {
+    const first = stamp(1, "2026-12"), second = stamp(1, "2026-12", [first]);
+    assert.notEqual(second.id, first.id);
+    assert.equal(stamp(1, "2026-12", [], { ["ledger.entries:" + first.id]: 1 }).id, second.id);
+    assert.ok(![first.id, second.id].includes(stamp(1, "2026-12", [second], { ["ledger.entries:" + first.id]: 1 }).id));
+  });
+  test("updatedAt 은 규칙·설정이 새로울수록 크고, 사람이 손댄 시각보다는 언제나 작다", () => {
+    const at = (r, s) => stampRecurring({ rule: 1 }, "2026-12", { recurring: [{ id: 1, updatedAt: r }], settings: { updatedAt: s }, entries: [] }).updatedAt;
+    const t = Date.UTC(2026, 11, 25);
+    assert.ok(at(t + 1, t) > at(t, t) && at(t, t + 1) > at(t, t));
+    assert.ok(at(Date.UTC(2100, 0, 1), Date.UTC(2100, 0, 1)) < Date.UTC(2020, 0, 1));
+    assert.equal(at(undefined, undefined), 0, "아주 옛 규칙처럼 시각이 없어도 숫자다");
+  });
 });
 
 describe("조회 — 필터와 CSV", () => {
