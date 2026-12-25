@@ -262,6 +262,26 @@ try{
   check("다시 연결되면 오프라인 입력이 서버로 올라간다", state.puts.length > putsBefore,
         putsBefore + " → " + state.puts.length);
 
+  /* 두 기기 — 서로의 입력을 받기 전에 각자 추가한 항목이 모두 남는다 (회귀) */
+  const page2 = await (await browser.newContext()).newPage();
+  page2.on("pageerror", e => errors.push("기기2 pageerror: " + e.message));
+  await page2.goto("http://localhost:" + port + "/", { waitUntil: "load" });
+  await page2.waitForSelector("#lock:not([hidden])", { timeout: 10000 });
+  await page2.fill("#lockPw", "family-secret-2026"); await page2.click("#lockGo");
+  const syncNow = async p => { await p.click("#nav-set"); await p.evaluate(() => { document.querySelector("#syncMsg").textContent = ""; });
+    await p.click("#btnSync"); await p.waitForFunction(() => /동기화됨/.test(document.querySelector("#syncMsg").textContent), null, { timeout: 20000 }); };
+  const memosOf = p => p.$$eval("#lg-month tbody tr[data-id]", r => r.map(x => x.children[3].textContent));
+  const lgAddOn = async (p, memo) => { await p.fill("#lq-amt", "1,000"); await p.fill("#lq-memo", memo); await p.press("#lq-memo", "Enter"); await p.waitForTimeout(100); };
+  await page2.waitForFunction(() => /동기화됨/.test(document.querySelector("#syncMsg").textContent), null, { timeout: 30000 });
+  await page.click("#nav-ledger"); await page2.click("#nav-ledger");
+  for(const m of ["PC-1", "PC-2", "PC-3"]) await lgAddOn(page, m);
+  for(const m of ["폰-1", "폰-2", "폰-3"]) await lgAddOn(page2, m);
+  await syncNow(page); await syncNow(page2); await syncNow(page);
+  await page.click("#nav-ledger"); await page2.click("#nav-ledger");
+  const both = ["PC-1", "PC-2", "PC-3", "폰-1", "폰-2", "폰-3"], m1 = await memosOf(page), m2 = await memosOf(page2);
+  check("두 기기가 각자 추가한 6건이 양쪽에 모두 있다", both.every(m => m1.includes(m) && m2.includes(m)),
+        "PC " + both.filter(m => m1.includes(m)).join(",") + " / 폰 " + both.filter(m => m2.includes(m)).join(","));
+
   /* 좁은 화면 — 폰에서 본문이 가로로 넘치면 안 된다 (표 자체의 스크롤은 허용) */
   await page.setViewportSize({ width: 390, height: 844 });
   await page.click("#nav-ledger"); await page.waitForSelector("#lq-amt", { timeout: 5000 });

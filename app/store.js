@@ -112,6 +112,27 @@ export function migrate(d){
   return out;
 }
 
+/* ── 새 항목 id ───────────────────────────────────────────────────────── */
+/** 병합은 id 로 같은 항목인지 가린다. 그러므로 기기끼리 상의하지 않고 만들어도 겹치지 않아야 한다.
+ *  예전에는 기기마다 seq 를 1씩 올려 썼다 — 두 기기가 따로 추가하면 같은 번호가 나와 한쪽이 통째로 덮였다.
+ *
+ *  id = 2020-01-01 부터의 초(30비트) × 2^22 + 난수(22비트)
+ *   - UUID 문자열이 아니라 정수인 이유: 새로고침하지 않은 옛 화면(v1.3.1 이하)도 같은 봉투를 읽고 쓴다.
+ *     옛 코드는 Math.max(...id) + 1 로 다음 번호를 정하므로 문자열이 하나라도 섞이면 seq 가 NaN 이 되어
+ *     그 기기에서 새로 넣는 항목이 전부 id NaN 한 건으로 뭉개진다. 화면도 Number(dataset.id) 로 찾는다.
+ *   - 2^52 보다 작아 정수 연산이 정확하고, 옛 화면이 그 뒤로 번호를 이어 붙일 자리도 남는다.
+ *   - 나중에 만든 것이 더 크다. 가계부의 '같은 날이면 나중에 넣은 것이 위' 정렬이 그대로 맞는다.
+ *   - 2^49 아래는 옛 순번과 가져오기 도구(tools/import_dieona.py)의 자리다. 시계가 틀린 기기도 거기 내려가지 않는다. */
+const ID_EPOCH = Date.UTC(2020, 0, 1);
+let lastId = 0;
+export function newId(now = Date.now()){
+  const sec = Math.min(2 ** 30 - 1, Math.max(2 ** 27, Math.floor((now - ID_EPOCH) / 1000)));
+  const rand = crypto.getRandomValues(new Uint32Array(1))[0] >>> 10;
+  // 한꺼번에 여러 건 만들거나 시계가 뒤로 가도 앞의 id 보다 크게 — 순서가 남고 스스로 겹치지 않는다
+  lastId = Math.max(sec * 2 ** 22, lastId + 1) + rand;
+  return lastId;
+}
+
 /* ── 키 ───────────────────────────────────────────────────────────────── */
 export async function storedKey(householdId){ return kvGet("keys", householdId); }
 export async function forgetKey(householdId){ return kvDel("keys", householdId); }
@@ -166,6 +187,7 @@ export function merge(local, remote){
   out.ledger.settings = (rL.settings && (rL.settings.updatedAt || 0) > ((lL.settings || {}).updatedAt || 0)) ? rL.settings : (lL.settings || rL.settings || defaultSettings());
   out.ledger.skipped = { ...(rL.skipped || {}), ...(lL.skipped || {}) };   // 건너뛰기는 합집합 — 한쪽이 지웠으면 지운 것이다
   out.tomb = tomb;
+  // 새 id 는 newId() 가 만든다. seq 는 아직 순번을 쓰는 옛 화면을 위해 남겨둔다
   out.seq = Math.max(local.seq || 1, remote.seq || 1,
     ...out.assets.map(a => a.id || 0), ...out.trades.map(t => t.id || 0),
     ...LEDGER_COLLS.flatMap(c => out.ledger[c].map(x => x.id || 0))) + 1;

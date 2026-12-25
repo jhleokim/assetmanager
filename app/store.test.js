@@ -2,7 +2,11 @@
  *  app/core/* 는 tools/build.js 가 core/ 에서 복사하므로 npm test 가 먼저 build 를 돌린다. */
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { merge, migrate, EMPTY, emptyLedger } from "./store.js";
+import { merge, migrate, newId, EMPTY, emptyLedger } from "./store.js";
+import { sample } from "./sample.js";
+import { resolveLoanLinks } from "./core/aggregate.js";
+import { quantityAt } from "./core/timeseries.js";
+import { expandRecurring, skipKey } from "./core/ledger.js";
 
 const base = (o = {}) => ({ ...EMPTY(), ...o });
 const snap = (ts, v) => ({ ts, asset: v, debt: 0, net: v, basis: v, detail: {} });
@@ -78,6 +82,71 @@ describe("병합 — id·updatedAt 기준, 삭제는 묘비로", () => {
     const out = merge(a, b).hist;
     assert.deepEqual(Object.keys(out["KR:005930"]).sort(), ["2026-08-01", "2026-09-01"]);
     assert.ok(out["RE:1"]);
+  });
+});
+
+describe("새 항목 id — 두 기기가 따로 만들어도 겹치지 않는다 (회귀)", () => {
+  const entry = (id, memo, t = 100) => ({ id, date: "2026-12-01", amount: 1000, kind: "expense",
+    cat: "식비", sub: "마트", memo, updatedAt: t });
+  const led = (entries, o = {}) => base({ ledger: { ...emptyLedger(), entries }, ...o });
+  const memos = d => d.ledger.entries.map(e => e.memo).sort();
+  const wire = d => migrate(JSON.parse(JSON.stringify(d)));            // 봉투를 거친 것과 같다
+  /** v1.3.1 이하 화면이 번호를 매기던 방식 그대로 */
+  const oldNextId = db => db.seq++;
+
+  test("동기화 전에 각자 추가한 항목이 양쪽에 모두 남는다", async () => {
+    // 예전에는 둘 다 seq 2,3,4 를 받아 병합에서 3건이 조용히 사라졌다. 쿼리를 달리하면 모듈 상태가 기기처럼 나뉜다
+    const pc = await import("./store.js?pc"), phone = await import("./store.js?phone");
+    const shared = entry(1, "공유"), now = Date.UTC(2026, 11, 1, 3);
+    const a = led([shared, ...["월세", "학원비", "장보기"].map(m => entry(pc.newId(now), m))], { seq: 2 });
+    const b = led([shared, ...["커피", "택시", "점심"].map(m => entry(phone.newId(now), m))], { seq: 2 });
+    const want = ["공유", "월세", "학원비", "장보기", "커피", "택시", "점심"].sort();
+    const server = wire(merge(a, wire(b)));
+    assert.deepEqual(memos(server), want);
+    assert.deepEqual(memos(merge(b, server)), want);
+  });
+  test("한꺼번에 만들어도 서로 다르고, 나중에 만든 것이 더 크다", () => {
+    const ids = Array.from({ length: 5000 }, () => newId());
+    assert.ok(ids.every((x, i) => Number.isSafeInteger(x) && (!i || x > ids[i - 1])));
+  });
+  test("화면의 data-id 문자열과 봉투 JSON 을 오가도 같은 값이다", () => {
+    const id = newId();
+    assert.equal(Number(String(id)), id);
+    assert.equal(JSON.parse(JSON.stringify({ id })).id, id);
+  });
+  test("시계가 틀린 기기도 옛 순번·가져오기 자리로 내려가지 않고 정수 한계를 넘지 않는다", async () => {
+    for(const [q, now] of [["1970", 0], ["2100", Date.UTC(2100, 0, 1)]]){
+      const id = (await import("./store.js?clock" + q)).newId(now);
+      assert.ok(id >= 2 ** 49 && id < 2 ** 52, q + " → " + id);
+    }
+  });
+  test("옛 정수 id 는 그대로 읽고, 옛 화면도 병합 결과에 번호를 이어 붙일 수 있다", () => {
+    // 옛 화면: 순번 seq 로 추가한 항목이 아직 안 올라갔다. 그 사이 새 화면이 서버에 올렸다
+    const old = led([entry(1, "옛 항목"), entry(2, "옛 화면이 추가")], { seq: 3 });
+    const server = wire(led([entry(1, "옛 항목"), entry(newId(), "새 화면이 추가")], { seq: 2 }));
+    const merged = merge(old, server);
+    assert.deepEqual(memos(merged), ["새 화면이 추가", "옛 항목", "옛 화면이 추가"]);
+    const ids = [oldNextId(merged), oldNextId(merged), oldNextId(merged)];
+    assert.ok(ids.every(Number.isSafeInteger), "UUID 를 쓰면 여기서 NaN 이 된다");
+    assert.equal(new Set([...ids, ...merged.ledger.entries.map(e => e.id)]).size, 6, "기존 항목과 겹치지 않는다");
+  });
+  test("대출·거래·부동산 이력·고정지출 연결이 병합 뒤에도 살아 있다", () => {
+    const s = sample(newId), rule = newId();
+    const made = { ...entry(newId(), "관리비"), rule };
+    const phone = base({ assets: s.assets, trades: s.trades, hist: s.hist,
+      ledger: { ...emptyLedger(), entries: [made], recurring: [{ id: rule, name: "관리비", amount: 1000, cat: "식비", sub: "마트", day: 1, updatedAt: 1 },
+        { id: 7, name: "옛 규칙", amount: 2000, cat: "식비", sub: "마트", day: 1, updatedAt: 1 }], skipped: { [skipKey(7, "2026-12")]: 1 } } });
+    // PC 에는 옛 순번으로 연결된 대출이 있다
+    const pc = base({ seq: 3, assets: [{ id: 1, cls: "부동산", owner: "공동", name: "옛 집", updatedAt: 1 }, { id: 2, cls: "부채", cat: "주택담보대출", name: "옛 대출", secures: 1, updatedAt: 1 }],
+      hist: { "RE:1": { "2026-01-01": 9e8 } } });
+    const out = merge(pc, wire(phone)), by = n => out.assets.find(a => a.name === n);
+    const links = resolveLoanLinks(out.assets);
+    assert.equal(links.get(2).propertyId, 1, "옛 연결");
+    assert.equal(links.get(by("자택 주담대").id).propertyId, by("송도 자택 아파트").id, "새 연결");
+    assert.ok(out.hist["RE:1"] && out.hist["RE:" + by("송도 자택 아파트").id]);
+    assert.equal(quantityAt(by("삼성전자"), "2025-04-01", out.trades).qty, 60, "거래 3건이 그 자산에 붙어 있다");
+    assert.deepEqual(expandRecurring(out.ledger.recurring, "2026-12", out.ledger.settings, out.ledger.entries, out.ledger.skipped), [],
+      "이미 만든 규칙·건너뛴 옛 규칙을 다시 만들지 않는다");
   });
 });
 

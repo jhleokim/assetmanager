@@ -31,7 +31,7 @@ const S = {
 const ctx = () => ({ quotes: S.quotes, fx: S.fx, ref: todayISO(), taxRate: S.db.set.afterTax ? TAX_INTEREST : 0 });
 const status = m => { $("#status").textContent = m; };
 const progress = (i, n) => { $("#progress > i").style.width = n ? (i / n * 100) + "%" : "0"; };
-const nextId = () => S.db.seq++;
+const nextId = () => Store.newId();
 const active = () => S.db.assets.filter(a => a.active !== 0);
 const byId = id => S.db.assets.find(a => a.id === Number(id));
 const owners = () => { const s = new Set(S.db.assets.map(a => a.owner).filter(Boolean)); return s.size ? [...s] : [...OWNERS_DEFAULT]; };
