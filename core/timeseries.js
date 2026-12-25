@@ -33,6 +33,27 @@ export function priceAt(index, key, dateISO){
 }
 
 /**
+ * 일별 시세를 이어 받는다 (증분 수신 — docs/NETWORK.md N8).
+ *
+ * 어디까지 받았는지는 저장된 이력의 마지막 날짜로 알 수 없다. [시세 갱신]도 그날 현재가를 같은 이력에
+ * 넣기 때문이다 — 그 날짜로 판단하면 과거를 한 번도 안 받았는데 다 받은 것으로 보인다. 그래서 실제로
+ * 받은 범위(got)를 따로 받는다. 마지막 날은 장중 값이었을 수 있으므로 그날부터 다시 받는다.
+ *
+ * @param {(fromISO:string)=>Promise<{rows:Array<[string,number]>}>} fetchFrom  날짜 오름차순
+ * @param {{from:string,to:string}|undefined} got  지난번까지 받은 범위
+ * @returns {{rows, got}}  응답 + 갱신된 범위
+ */
+export async function pullSeries(fetchFrom, got, { today, years }){
+  const want = addDays(today, -Math.round(365 * years));
+  let from = got && got.from <= want ? got.to : want;
+  let r = await fetchFrom(from);
+  // 지난번 끝과 맞닿지 않으면 사이가 빈다 (해외 시세는 서버가 달 단위로 끊어 받는다) → 전체를 다시 받는다
+  if(from !== want && !(r.rows.length && r.rows[0][0] <= from)) r = await fetchFrom(from = want);
+  if(!r.rows.length) return { ...r, got };
+  return { ...r, got: { from: from === want ? want : got.from, to: r.rows.at(-1)[0] } };
+}
+
+/**
  * dateISO 시점의 보유수량.
  *
  * 프로토타입 버그(P0-6) 수정: 거래기록 합계가 현재 수량과 다를 때 과거 전체에 배수를

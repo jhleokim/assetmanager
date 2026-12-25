@@ -1,7 +1,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { makeD1 } from "./d1-test.js";
-import { ensureUser, householdsFor, memberRole, getVault, putVault, invite } from "./sync.js";
+import { ensureUser, householdsFor, memberRole, getVault, putVault, setVerifier, invite } from "./sync.js";
 
 const SCHEMA = new URL("./schema.sql", import.meta.url).pathname;
 const ENV = { v: 1, kdf: { alg: "PBKDF2-SHA256", iterations: 600000, salt: "c2FsdA==" }, iv: "aXY=", ct: "Y3Q=" };
@@ -53,6 +53,28 @@ describe("사용자·가구 부트스트랩", () => {
     const owner = await ensureUser(db, "o@x.com");
     const [h] = await householdsFor(db, owner, { saltB64: "s" });
     assert.equal((await invite(db, h.id, owner.id, "x@x.com", "owner")).status, 400);
+  });
+});
+
+describe("잠금 암호 검증기 — 처음 정한 것만 남는다 (회귀)", () => {
+  const V = ct => ({ ...ENV, ct });
+  const saved = async (db, u) => JSON.parse((await householdsFor(db, u))[0].verifier);
+
+  test("이미 정해진 검증기는 덮어쓰지 않고, 정해진 것을 돌려준다", async () => {
+    const db = makeD1(SCHEMA);
+    const u = await ensureUser(db, "u@x.com");
+    const [h] = await householdsFor(db, u, { saltB64: "s" });
+    const a = await setVerifier(db, h.id, V("QQ=="));       // PC: 암호 A
+    const r = await setVerifier(db, h.id, V("Qg=="));       // 폰: 같은 화면이 떠 있다가 암호 B
+    assert.deepEqual(await saved(db, u), V("QQ=="), "암호 A 로 잠근 금고를 A 로 열 수 있어야 한다");
+    assert.equal(a.status, 200);
+    assert.equal(r.status, 412, "409 면 옛 화면이 성공으로 안다 (app/api.js)");
+    assert.deepEqual(r.verifier, V("QQ=="));
+  });
+  test("없는 가구는 검증기 없이 거절한다", async () => {
+    const r = await setVerifier(makeD1(SCHEMA), "없음", V("QQ=="));
+    assert.equal(r.status, 412);
+    assert.equal(r.verifier, null);
   });
 });
 

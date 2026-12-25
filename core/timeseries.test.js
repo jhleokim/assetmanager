@@ -1,7 +1,8 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { quantityAt, costBasisAt, priceAt, indexHistory, valueAtDate, reconstruct } from "./timeseries.js";
+import { quantityAt, costBasisAt, priceAt, indexHistory, valueAtDate, reconstruct, pullSeries } from "./timeseries.js";
 import { FLAG } from "./valuation.js";
+import { addDays } from "./date.js";
 
 const near = (a, b, tol = 1) => assert.ok(Math.abs(a - b) <= tol, `${a} !== ${b} (±${tol})`);
 
@@ -190,5 +191,53 @@ describe("reconstruct", () => {
   test("날짜가 오름차순이고 마지막이 오늘이다", () => {
     assert.equal(r.dates[r.dates.length - 1], "2026-01-02");
     for(let i = 1; i < r.dates.length; i++) assert.ok(r.dates[i] > r.dates[i - 1]);
+  });
+});
+
+describe("pullSeries — 일별 시세 이어 받기 (회귀)", () => {
+  /** 거래일마다 값이 있는 서버. 요청한 시작일을 calls 에 적는다. limit 는 서버가 끊어 주는 최대 일수 */
+  const server = (today, { listed = "2000-01-01", limit = Infinity } = {}) => {
+    const calls = [];
+    return { calls, fetchFrom: async from => { calls.push(from); const rows = [];
+      let d = [from, listed, limit === Infinity ? from : addDays(today, -limit)].sort().at(-1);
+      for(; d <= today; d = addDays(d, 1)) rows.push([d, 100]);
+      return { rows, cached: false }; } };
+  };
+  const today = "2026-12-25", y3 = "2023-12-26";
+
+  test("받은 적이 없으면 기간 전체를 받는다 — 시세 갱신이 오늘 값을 넣어둔 것과 무관하게", async () => {
+    // 예전에는 이력의 마지막 날(오늘) + 1일부터 요청해서 0건이었다
+    const s = server(today), r = await pullSeries(s.fetchFrom, undefined, { today, years: 3 });
+    assert.deepEqual(s.calls, [y3]);
+    assert.deepEqual(r.got, { from: y3, to: today });
+    assert.equal(r.cached, false, "응답의 나머지 값도 그대로 돌려준다");
+  });
+  test("다음에는 지난번에 받은 마지막 날부터 — 그날은 장중 값이었을 수 있다", async () => {
+    const s = server("2026-12-28"), r = await pullSeries(s.fetchFrom, { from: y3, to: today }, { today: "2026-12-28", years: 3 });
+    assert.deepEqual(s.calls, [today]);
+    assert.deepEqual(r.rows.map(x => x[0]), ["2026-12-25", "2026-12-26", "2026-12-27", "2026-12-28"]);
+    assert.deepEqual(r.got, { from: y3, to: "2026-12-28" });
+  });
+  test("더 긴 기간을 고르면 처음부터 다시 받는다", async () => {
+    const s = server(today), r = await pullSeries(s.fetchFrom, { from: "2025-12-25", to: "2026-12-24" }, { today, years: 3 });
+    assert.deepEqual(s.calls, [y3]);
+    assert.deepEqual(r.got, { from: y3, to: today });
+  });
+  test("이어 받은 것이 지난번 끝과 맞닿지 않으면 전체를 다시 받는다", async () => {
+    // 해외: 33일 전부터 달라고 하면 서버는 '1mo' 만 준다 → 사흘이 빈다
+    let n = 0; const full = server(today), cut = server(today, { limit: 30 });
+    const r = await pullSeries(from => (n++ ? full : cut).fetchFrom(from), { from: y3, to: "2026-11-22" }, { today, years: 3 });
+    assert.deepEqual([...cut.calls, ...full.calls], ["2026-11-22", y3]);
+    assert.deepEqual(r.got, { from: y3, to: today });
+  });
+  test("상장이 늦어 앞부분이 없어도 다음부터는 이어 받는다", async () => {
+    const s = server(today, { listed: "2026-06-01" });
+    const a = await pullSeries(s.fetchFrom, undefined, { today, years: 3 });
+    await pullSeries(s.fetchFrom, a.got, { today, years: 3 });
+    assert.deepEqual(s.calls, [y3, today]);
+  });
+  test("한 건도 못 받았으면 받은 것으로 치지 않는다", async () => {
+    const r = await pullSeries(async () => ({ rows: [] }), undefined, { today, years: 3 });
+    assert.equal(r.got, undefined);
   });
 });

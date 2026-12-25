@@ -150,8 +150,8 @@ async function route(request, env, url){
     await requireMember(db, hid, user.id, ["owner"]);
     const body = await request.json().catch(() => null);
     if(!body || !body.ct) return err("검증기 봉투 필요");
-    await setVerifier(db, hid, body);
-    return json({ ok: true });
+    const r = await setVerifier(db, hid, body);
+    return json(r, r.status);
   }
   if(p === "/api/household/invite" && request.method === "POST"){
     await requireMember(db, hid, user.id, ["owner"]);

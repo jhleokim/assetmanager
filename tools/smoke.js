@@ -6,6 +6,7 @@ import { readFile, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join, extname } from "node:path";
 import { existsSync, readdirSync } from "node:fs";
+import { deriveKey, makeVerifier, open } from "../core/crypto.js";
 
 const require = createRequire(import.meta.url);
 const pwPath = process.env.PW_CORE || "playwright-core";
@@ -23,7 +24,8 @@ function findChrome(root){
 }
 
 /* ── 가짜 API ─────────────────────────────────────────────────────────── */
-const state = { version: 0, envelope: null, verifier: null, puts: [], down: false };
+const state = { version: 0, envelope: null, verifier: null, puts: [], down: false, putDelay: 0, getDelay: 0, getFail: 0, histFrom: [] };
+const SALT = "c2FsdHNhbHRzYWx0c2FsdA==";
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".json": "application/json" };
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
@@ -32,15 +34,22 @@ const server = http.createServer(async (req, res) => {
   if(url.pathname.startsWith("/api/")){
     if(state.down){ res.writeHead(503, { "content-type": "application/json" }); res.end('{"error":"서버 점검"}'); return; }
     if(url.pathname === "/api/me") return send(200, { user: { id: "u1", email: "test@example.com", name: "test" },
-      households: [{ id: "h1", name: "테스트 가족", role: "owner", kdfSalt: "c2FsdHNhbHRzYWx0c2FsdA==", verifier: state.verifier }] });
-    if(url.pathname === "/api/vault" && req.method === "GET") return send(200, { version: state.version, envelope: state.envelope });
+      households: [{ id: "h1", name: "테스트 가족", role: "owner", kdfSalt: SALT, verifier: state.verifier }] });
+    if(url.pathname === "/api/vault" && req.method === "GET"){
+      if(state.getDelay) await new Promise(r => setTimeout(r, state.getDelay));
+      if(state.getFail){ state.getFail--; return send(500, { error: "일시 오류" }); }
+      return send(200, { version: state.version, envelope: state.envelope }); }
     if(url.pathname === "/api/vault" && req.method === "PUT"){ const b = await body(); state.puts.push(b);
       if(b.baseVersion !== state.version) return send(409, { error: "conflict", version: state.version });
-      state.version++; state.envelope = b.envelope; return send(200, { version: state.version }); }
-    if(url.pathname === "/api/household/verifier"){ state.verifier = await body(); return send(200, { ok: true }); }
+      state.version++; state.envelope = b.envelope; const version = state.version;
+      if(state.putDelay) await new Promise(r => setTimeout(r, state.putDelay));           // 느린 업로드 흉내
+      return send(200, { version }); }
+    if(url.pathname === "/api/household/verifier"){ const v = await body();             // worker/sync.js 와 같은 규칙: 한 번만
+      if(state.verifier) return send(412, { error: "다른 기기에서 먼저 정했습니다", verifier: state.verifier });
+      state.verifier = v; return send(200, { ok: true }); }
     if(url.pathname === "/api/quote") return send(200, { quotes: { "KR:005930": { price: 71000, diff: 500, rate: 0.7 }, "KR:360750": { price: 25500 },
       "US:AAPL": { price: 210 }, FX: { USD: 1380 }, "IDX:KOSPI": { price: 2800, diff: 10, rate: 0.36 } }, errors: { "KR:000660": "시세 없음" } });
-    if(url.pathname === "/api/history") return send(200, { rows: [["2026-08-01", 70000], ["2026-08-15", 70500], ["2026-09-01", 71000]], cached: false });
+    if(url.pathname === "/api/history"){ state.histFrom.push(url.searchParams.get("from")); return send(200, { rows: [["2026-08-01", 70000], ["2026-08-15", 70500], ["2026-09-01", 71000]], cached: false }); }
     if(url.pathname === "/api/rtms") return send(200, { months: ["202609", "202608"], cachedMonths: 1, errors: [], totalDeals: 3,
       deals: [{ date: "2026-08-14", name: "송도더샵", dong: "송도동", area: 84.98, floor: "12", amount: 920e6, unit: 10826 }],
       summary: { value: 925e6, n: 3, outliers: 0, unitMedian: 10880, unitMin: 10700, unitMax: 11000, lastDate: "2026-08-14", lastAmount: 920e6 }, msg: "" });
@@ -71,6 +80,11 @@ try{
   await page.goto("http://localhost:" + port + "/", { waitUntil: "load" });
   await page.waitForSelector("#lock:not([hidden])", { timeout: 10000 });
   check("잠금 화면이 먼저 뜬다 (검증기 없음 → 최초 설정)", await page.isVisible("#lockPw2"));
+  /* 두 번째 기기도 같은 때 '처음 정하기' 화면에 있다 */
+  const page2 = await (await browser.newContext()).newPage();
+  page2.on("pageerror", e => errors.push("기기2 pageerror: " + e.message));
+  await page2.goto("http://localhost:" + port + "/", { waitUntil: "load" });
+  await page2.waitForSelector("#lock:not([hidden])", { timeout: 10000 });
   await page.fill("#lockPw", "family-secret-2026"); await page.fill("#lockPw2", "family-secret-2026");
   await page.click("#lockGo");
   await page.waitForFunction(() => document.querySelector("#lock").hidden, null, { timeout: 30000 });   // PBKDF2 600k
@@ -97,6 +111,18 @@ try{
   check("봉투가 D1 한 칸 한도(2MB) 안", JSON.stringify(put.envelope).length < 1_800_000,
         (JSON.stringify(put.envelope).length / 1e6).toFixed(3) + "MB");
 
+  /* 나중 기기가 다른 암호를 '처음 정해도' 먼저 정한 암호와 금고가 그대로다 (회귀) */
+  const firstVerifier = state.verifier;
+  const unlock2 = async pw => { await page2.fill("#lockPw", pw); if(await page2.isVisible("#lockPw2")) await page2.fill("#lockPw2", pw);
+    await page2.click("#lockGo"); await page2.waitForFunction(() => document.querySelector("#lock").hidden || !document.querySelector("#lockGo").disabled, null, { timeout: 30000 }); };
+  await unlock2("other-secret-2026");
+  check("먼저 등록된 검증기가 바뀌지 않는다", state.verifier === firstVerifier);
+  check("나중 기기는 열리지 않고 기존 암호를 묻는다", !(await page2.$eval("#lock", e => e.hidden)) && !(await page2.isVisible("#lockPw2")), await page2.textContent("#lockErr"));
+  await page.waitForFunction(() => /✓ 동기화/.test(document.querySelector("#barStore").textContent), null, { timeout: 15000 });   // 샘플까지 올라간 뒤
+  if(!(await page2.$eval("#lock", e => e.hidden))) await unlock2("family-secret-2026");
+  await page2.waitForFunction(() => document.querySelectorAll("#tblAssets tbody tr[data-id]").length > 10, null, { timeout: 15000 }).catch(() => {});
+  check("먼저 정한 암호로 나중 기기에서 금고가 열린다", (await page2.$$eval("#tblAssets tbody tr[data-id]", r => r.length)) === n);
+
   /* XSS: 자산명에 페이로드 */
   await page.click("#nav-assets");
   const payload = `<img src=x onerror="window.__xss=1"><script>window.__xss=2</script>'"`;
@@ -117,6 +143,21 @@ try{
   check("Enter로 인라인 편집 진입", !!(await page.$("#tblAssets td input")));
   await page.keyboard.press("Escape");
   check("Escape로 복원", !(await page.$("#tblAssets td input")));
+
+  /* 메모만 고치거나 Tab 으로 지나가도 소수점 수량이 잘리지 않는다 (회귀) */
+  await page.fill("#qa-name", "소수점 코인"); await page.fill("#qa-qty", "0.12345678"); await page.fill("#qa-avg", "1234567.891");
+  await page.click("#qaAdd"); await page.waitForTimeout(200);
+  const coin = () => page.evaluate(() => new Promise(resolve => { const rq = indexedDB.open("assetmanager");
+    rq.onsuccess = () => { const g = rq.result.transaction("kv").objectStore("kv").get("db:h1"); g.onsuccess = () => resolve(g.result.assets.find(a => a.name === "소수점 코인")); }; }));
+  await page.click("#tblAssets tr.sel td"); await page.click("#btnEdit");
+  await page.fill("#fm-memo", "메모만 수정"); await page.click("#fmSave"); await page.waitForTimeout(200);
+  let cn = await coin();
+  check("상세 창에서 메모만 고치면 수량이 그대로다", cn.memo === "메모만 수정" && cn.qty === 0.12345678 && cn.avg === 1234567.891, cn.qty + " / " + cn.avg);
+  const savedAt = cn.updatedAt;
+  await page.dblclick("#tblAssets tr.sel td[data-f=code]");
+  for(let i = 0; i < 3; i++){ await page.keyboard.press("Tab"); await page.waitForTimeout(100); }
+  await page.keyboard.press("Escape"); await page.waitForTimeout(100); cn = await coin();
+  check("표에서 Tab 으로 지나가기만 하면 저장하지 않는다", cn.qty === 0.12345678 && cn.updatedAt === savedAt, String(cn.qty));
 
   /* 시세 갱신 (가짜 서버 1회 왕복) */
   await page.click("#btnRefresh");
@@ -144,6 +185,17 @@ try{
   await page.waitForSelector("#chTrend1 svg", { timeout: 10000 });
   check("자산 추이 차트 (투입원금 시계열)", true);
   check("추정 구간 안내 표시", /추정/.test(await page.textContent("#trFlags")));
+
+  /* 시세 갱신을 먼저 눌러도 과거 일별 시세를 받는다. 두 번째부터는 이어 받는다 (회귀) */
+  const autos = await page.$$eval("#dtSel option", o => o.length);
+  const pullAll = async () => { state.histFrom.length = 0; await page.evaluate(() => { document.querySelector("#status").textContent = ""; });
+    await page.click("#btnTrendFetch"); await page.waitForFunction(() => /추정 시계열/.test(document.querySelector("#status").textContent), null, { timeout: 10000 }); };
+  const daysAgo = iso => (Date.now() - new Date(iso)) / 86400e3;
+  await pullAll();
+  check("[일괄 수신]이 종목마다 3년 전부터 요청한다", state.histFrom.length === autos && state.histFrom.every(d => daysAgo(d) > 1093),
+        "종목 " + autos + "개, 요청 " + state.histFrom.length + "번 " + state.histFrom[0]);
+  await pullAll();
+  check("다시 누르면 받은 마지막 날부터 이어 받는다", state.histFrom.length === autos && state.histFrom.every(d => d === "2026-09-01"), state.histFrom.join(","));
 
   /* 부동산 실거래가 */
   await page.click("#nav-re"); await page.click("#tblRe tbody tr[data-id]");
@@ -262,6 +314,52 @@ try{
   check("다시 연결되면 오프라인 입력이 서버로 올라간다", state.puts.length > putsBefore,
         putsBefore + " → " + state.puts.length);
 
+  /* 두 기기 — 서로의 입력을 받기 전에 각자 추가한 항목이 모두 남는다 (회귀) */
+  const syncNow = async p => { await p.click("#nav-set"); await p.evaluate(() => { document.querySelector("#syncMsg").textContent = ""; });
+    await p.click("#btnSync"); await p.waitForFunction(() => /동기화됨/.test(document.querySelector("#syncMsg").textContent), null, { timeout: 20000 }); };
+  const memosOf = p => p.$$eval("#lg-month tbody tr[data-id]", r => r.map(x => x.children[3].textContent));
+  const lgAddOn = async (p, memo) => { await p.fill("#lq-amt", "1,000"); await p.fill("#lq-memo", memo); await p.press("#lq-memo", "Enter"); await p.waitForTimeout(100); };
+  await syncNow(page2);
+  await page.click("#nav-ledger"); await page2.click("#nav-ledger");
+  for(const m of ["PC-1", "PC-2", "PC-3"]) await lgAddOn(page, m);
+  for(const m of ["폰-1", "폰-2", "폰-3"]) await lgAddOn(page2, m);
+  await syncNow(page); await syncNow(page2); await syncNow(page);
+  await page.click("#nav-ledger"); await page2.click("#nav-ledger");
+  const both = ["PC-1", "PC-2", "PC-3", "폰-1", "폰-2", "폰-3"], m1 = await memosOf(page), m2 = await memosOf(page2);
+  check("두 기기가 각자 추가한 6건이 양쪽에 모두 있다", both.every(m => m1.includes(m) && m2.includes(m)),
+        "PC " + both.filter(m => m1.includes(m)).join(",") + " / 폰 " + both.filter(m => m2.includes(m)).join(","));
+
+  /* 두 기기가 같은 달 [고정지출 채우기]를 각자 눌러도 한 건이고, 먼저 채워 고친 금액이 남는다 (회귀) */
+  await page.click("#lgNext"); await page2.click("#lgNext");
+  await page2.context().setOffline(true);                       // 폰은 PC 가 채운 것을 아직 모른다
+  const pend = [await page.textContent("#lgFill"), await page2.textContent("#lgFill")];
+  await page.click("#lgFill"); await page.focus("#lg-month tbody tr[data-id]"); await page.keyboard.press("Enter");
+  await page.fill("#le-amt", "162,000"); await page.click("#leSave");
+  await syncNow(page);
+  await page2.click("#lgFill"); await page2.context().setOffline(false);
+  await syncNow(page2); await syncNow(page);
+  await page.click("#nav-ledger"); await page2.click("#nav-ledger");
+  const ruleRows = p => p.$$eval("#lg-month tbody tr[data-id]", r => r.filter(x => /규칙/.test(x.textContent)).map(x => x.children[4].textContent).join(","));
+  const fills = [await ruleRows(page), await ruleRows(page2)];
+  check("두 기기가 같은 달 고정지출을 각자 채워도 한 건이고 고친 금액이 남는다", pend.every(t => /1건 미기입/.test(t)) && fills.every(t => t === "−162,000"), pend.join(" / ") + " → " + fills.join(" / "));
+  await page.click("#lgPrev");
+  await page2.context().close();
+
+  /* 느린 업로드 중에 입력한 항목이 동기화가 끝난 뒤에도 남고, 스스로 다시 올라간다 (회귀) */
+  await page.click("#nav-ledger"); state.putDelay = 1200;
+  const putsSlow = state.puts.length;
+  await lgAddOn(page, "업로드 전");
+  while(state.puts.length === putsSlow) await page.waitForTimeout(50);            // 저장 2.5초 뒤 업로드가 시작된다
+  await lgAddOn(page, "업로드 중");
+  await page.waitForFunction(() => /동기화됨/.test(document.querySelector("#syncMsg").textContent), null, { timeout: 10000 });
+  await page.waitForTimeout(200);
+  const slow = await memosOf(page);
+  check("업로드 중에 입력한 항목이 남는다", slow.includes("업로드 전") && slow.includes("업로드 중"), slow.slice(0, 3).join(","));
+  check("아직 안 올라간 것이 있으면 미동기화로 보인다", /미동기화/.test(await page.textContent("#barStore")));
+  await page.waitForFunction(() => /✓ 동기화/.test(document.querySelector("#barStore").textContent), null, { timeout: 10000 }).catch(() => {});
+  check("업로드 중에 입력한 항목도 스스로 올라간다", state.puts.length === putsSlow + 2, "PUT " + (state.puts.length - putsSlow) + "회");
+  state.putDelay = 0;
+
   /* 좁은 화면 — 폰에서 본문이 가로로 넘치면 안 된다 (표 자체의 스크롤은 허용) */
   await page.setViewportSize({ width: 390, height: 844 });
   await page.click("#nav-ledger"); await page.waitForSelector("#lq-amt", { timeout: 5000 });
@@ -284,6 +382,34 @@ try{
   check("입력칸이 화면에 맞게 줄어든다", m.amtW > 80 && m.amtW < 200, Math.round(m.amtW) + "px");
   check("빠른 입력이 여러 줄로 쌓인다", m.rows >= 3, m.rows + "줄");
   await page.setViewportSize({ width: 1280, height: 720 });
+
+  /* 다른 기기가 암호만 등록하고 아직 올리지 못한 가구. 오프라인에서 다른 암호를 정해 둔 기기가 그 빈 금고에 먼저
+     올리면 새 기기에서는 어느 암호로도 열 수 없다 (회귀) */
+  await page.close();
+  Object.assign(state, { version: 0, envelope: null, verifier: null, puts: [] });
+  const page3 = await (await browser.newContext()).newPage();
+  page3.on("pageerror", e => errors.push("기기3 pageerror: " + e.message)); page3.on("dialog", d => d.dismiss());
+  await page3.goto("http://localhost:" + port + "/", { waitUntil: "load" }); await page3.waitForSelector("#lock:not([hidden])", { timeout: 10000 });
+  state.down = true;
+  await page3.reload({ waitUntil: "load" }); await page3.waitForSelector("#lock:not([hidden])", { timeout: 20000 });
+  await page3.fill("#lockPw", "phone-secret-2026"); await page3.fill("#lockPw2", "phone-secret-2026"); await page3.click("#lockGo");
+  await page3.waitForFunction(() => document.querySelector("#lock").hidden, null, { timeout: 30000 });
+  await page3.click("#nav-ledger"); await lgAddOn(page3, "폰 오프라인"); await page3.click("#nav-set");
+  const familyKey = await deriveKey("family-secret-2026", SALT); state.verifier = await makeVerifier(familyKey, SALT);
+  state.down = false; state.getDelay = 400;
+  await page3.click("#btnSync"); await page3.waitForTimeout(200); await page3.click("#btnSync");     // 키를 확인하는 동안 한 번 더 불린다
+  const asked = await page3.waitForSelector("#lock:not([hidden])", { timeout: 5000 }).then(() => true, () => false);
+  await page3.waitForTimeout(800);
+  check("다시 연결되면 올리기 전에 먼저 정한 암호를 묻는다", asked && !state.puts.length && !(await page3.isVisible("#lockPw2")), "PUT " + state.puts.length + "회");
+  state.getDelay = 0; state.getFail = 2;                         // 부팅 때도 첫 동기화 때도 확인에 실패한다
+  await page3.reload({ waitUntil: "load" });
+  await page3.waitForFunction(() => /동기화됨|실패/.test(document.querySelector("#syncMsg").textContent), null, { timeout: 15000 });
+  check("키를 확인하지 못했으면 빈 금고에 올리지 않는다", !state.puts.length && /올리지 않았습니다/.test(await page3.textContent("#syncMsg")), await page3.textContent("#syncMsg"));
+  await page3.click("#nav-set"); await page3.click("#btnSync"); await page3.waitForSelector("#lock:not([hidden])", { timeout: 5000 });
+  await page3.fill("#lockPw", "family-secret-2026"); await page3.click("#lockGo");
+  await page3.waitForFunction(() => /동기화됨/.test(document.querySelector("#syncMsg").textContent), null, { timeout: 30000 });
+  const first = await open(familyKey, state.puts[0].envelope).catch(() => null);
+  check("그 암호를 넣으면 이 기기의 기록이 그 암호로 잠겨 올라간다", !!first && first.ledger.entries.some(e => e.memo === "폰 오프라인"));
 
   check("페이지 오류 없음", errors.length === 0, errors.slice(0, 3).join(" | "));
 }catch(e){ check("예외 없이 완료", false, e.message); errors.forEach(x => console.log("   ", x)); }

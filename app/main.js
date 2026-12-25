@@ -3,10 +3,10 @@
 import { h, replace, clear, table } from "./core/html.js";
 import { evaluate, priceKey, FLAG, TAX_INTEREST } from "./core/valuation.js";
 import { buildRows, totals, groupSum, resolveLoanLinks, loansFor, loanToValue } from "./core/aggregate.js";
-import { reconstruct, indexHistory, priceAt } from "./core/timeseries.js";
+import { reconstruct, indexHistory, priceAt, pullSeries } from "./core/timeseries.js";
 import { pool } from "./core/pool.js";
 import * as F from "./format.js";
-import { fmtWon, fmtNum, fmtPct, pnum, todayISO, nowKST, dOf, addDays, isoOf, maskAcct, marketOf,
+import { fmtWon, fmtNum, editNum, fmtPct, pnum, todayISO, nowKST, dOf, addDays, isoOf, maskAcct, marketOf,
          C, PAL, CLS_COLOR, CLASSES, CATS, MODES, MODE_DESC, DEFMODE, INDEXES, RTMS_KINDS, LAWD, OWNERS_DEFAULT } from "./format.js";
 import { emptyChart, lineChart, donutChart, groupedBar, stackedBar, stackedArea, treemap } from "./charts.js";
 import * as Store from "./store.js";
@@ -25,35 +25,45 @@ const S = {
   quotes: {}, quoteAt: {}, fx: { USD: 1380 }, idx: {}, quoteErrs: {},
   rows: [], tot: null, links: new Map(),
   sel: { asset: null, cat: null, re: null }, sort: { f: null, dir: 1 },
-  deals: [], reSummary: null, online: true, syncing: false, dirty: false,
-  offline: false, pendingVerifier: null, vaultBytes: 0, households: [], booted: false
+  deals: [], reSummary: null, online: true, syncing: false, again: false, dirty: false, rev: 0,
+  offline: false, settled: false, vaultBytes: 0, households: [], booted: false
 };
 const ctx = () => ({ quotes: S.quotes, fx: S.fx, ref: todayISO(), taxRate: S.db.set.afterTax ? TAX_INTEREST : 0 });
 const status = m => { $("#status").textContent = m; };
 const progress = (i, n) => { $("#progress > i").style.width = n ? (i / n * 100) + "%" : "0"; };
-const nextId = () => S.db.seq++;
+const nextId = () => Store.newId();
 const active = () => S.db.assets.filter(a => a.active !== 0);
 const byId = id => S.db.assets.find(a => a.id === Number(id));
 const owners = () => { const s = new Set(S.db.assets.map(a => a.owner).filter(Boolean)); return s.size ? [...s] : [...OWNERS_DEFAULT]; };
 const touch = o => { o.updatedAt = Date.now(); return o; };
 
 /* ── 저장 · 동기화 ────────────────────────────────────────────────────── */
+const SYNC_DELAY = 2500;
 let saveTimer = null;
 async function save({ syncNow = false } = {}){
-  S.dirty = true;
+  S.dirty = true; S.rev++;
   await Store.saveLocal(S.hh.id, S.db);
   paintStore();
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(syncUp, syncNow ? 0 : 2500);
+  saveTimer = setTimeout(syncUp, syncNow ? 0 : SYNC_DELAY);
 }
 async function syncUp(){
+  if(S.syncing) S.again = true;
   if(!S.key || S.syncing) return;
-  if(S.offline && !(await goOnline())){ syncMsg("오프라인 — 이 기기에만 저장됩니다", true); paintStore(); return; }
-  S.syncing = true; syncMsg("동기화 중…");
+  S.syncing = true; S.again = false;            // 다시 연결하고 키를 맞추는 동안에도 켜 둔다. 겹쳐 불린 것이 맞추기 전의 키로 돌면 안 된다
+  if(S.offline && !(await goOnline())){
+    S.syncing = false; syncMsg("오프라인 — 이 기기에만 저장됩니다", true); paintStore();
+    if(S.again) syncUp();                       // 확인하는 사이에 연결됐다는 신호가 왔을 수 있다
+    return;
+  }
+  if(!S.settled) await settleKey();             // 부팅·재연결 때 확인하지 못했으면 여기서 다시 한다
+  syncMsg("동기화 중…");
+  const rev = S.rev;                            // 여기서부터 끝날 때까지 바뀐 것은 이번 봉투에 없을 수 있다
   try{
-    const r = await Store.sync({ api, householdId: S.hh.id, key: S.key, kdfSalt: S.hh.kdfSalt,
+    const r = await Store.sync({ api, householdId: S.hh.id, key: S.key, kdfSalt: S.hh.kdfSalt, verifier: S.hh.verifier,
                                  local: S.db, today: todayISO() });
-    S.db = r.db; S.dirty = false; S.vaultBytes = r.bytes || S.vaultBytes;
+    S.db = Store.applySync(S.db, r, { today: todayISO() });
+    S.dirty = S.rev !== rev; S.vaultBytes = r.bytes || S.vaultBytes;
     await Store.saveLocal(S.hh.id, S.db);
     syncMsg("동기화됨 v" + r.version + (r.pulled ? " · 병합" : "") + (r.pruned ? " · 오래된 시세 정리" : ""), false);
     if(r.pulled || r.pruned) renderAll();
@@ -62,6 +72,8 @@ async function syncUp(){
     if(!navigator.onLine) S.offline = true;
   }
   S.syncing = false; paintStore();
+  // 도는 동안 불린 syncUp 은 그냥 돌아갔다. 그 사이 저장한 것이 있으면 한 번 더 올린다
+  if(S.rev !== rev){ clearTimeout(saveTimer); saveTimer = setTimeout(syncUp, SYNC_DELAY); }
 }
 /** 서버에 다시 닿는지 확인하고, 닿으면 오프라인 동안 밀린 일을 처리한다 */
 async function goOnline(){
@@ -72,13 +84,22 @@ async function goOnline(){
     S.households = me.households || [];
     S.hh = S.households.find(x => x.id === S.hh.id) || S.households[0];
     S.offline = false;
-    if(S.pendingVerifier){                      // 오프라인에서 처음 정한 잠금 암호를 이제 등록한다
-      await api.household.setVerifier(S.hh.id, S.pendingVerifier);
-      S.hh.verifier = S.pendingVerifier; S.pendingVerifier = null;
-    }
+    await settleKey();                          // 오프라인에서 처음 정한 잠금 암호를 이제 등록한다
     await Store.saveIdentity({ user: S.me, households: me.households.map(h => h.id === S.hh.id ? S.hh : h) });
     return true;
   }catch{ return false; }
+}
+/** 기기에 남은 키를 가구의 검증기와 맞춘다. 예전에 등록이 실패한 채 비어 있던 검증기도 여기서 채워진다.
+ *  다른 기기가 다른 암호로 먼저 정했으면 그 암호를 묻는다 (이 기기에 적은 것은 IndexedDB 에 그대로 있다). */
+const claim = key => Store.claimVerifier({ api, householdId: S.hh.id, key, kdfSalt: S.hh.kdfSalt, verifier: S.hh.verifier });
+async function settleKey(){
+  try{ S.hh.verifier = await claim(S.key); }
+  catch(e){
+    if(!e.verifier) return;                     // 권한 없음·일시 오류. 다음 동기화 때 다시 한다
+    S.key = null;
+    S.key = await askPassphrase({ first: false, msg: e.message });
+  }
+  S.settled = true;
 }
 function syncMsg(m, err){ const n = $("#syncMsg"); n.textContent = m; n.className = "sync" + (err ? " err" : ""); }
 async function paintStore(){
@@ -247,7 +268,7 @@ function beginEdit(td){
       .map(v => h("option", { value: v, selected: v === a[f] }, v)));
   }else{
     inp = h("input", { type: "text", class: kind === "num" ? "num" : null,
-      value: kind === "num" ? (a[f] ? fmtNum(a[f], 4) : "") : (a[f] == null ? "" : a[f]) });
+      value: kind === "num" ? editNum(a[f]) : (a[f] == null ? "" : a[f]) });
   }
   replace(td, inp); inp.focus(); if(inp.select) inp.select();
   let done = false;
@@ -339,7 +360,7 @@ function openAssetForm(id){
       else if(kind === "cmp") ctrl = h("select", { id: "fm-" + f }, h("option", { value: "simple", selected: a.compound !== "monthly" }, "단리"), h("option", { value: "monthly", selected: a.compound === "monthly" }, "월복리"));
       else if(kind === "secures") ctrl = h("select", { id: "fm-" + f }, h("option", { value: "" }, "(없음)"), props.map(p => h("option", { value: p.id, selected: String(p.id) === String(a.secures || "") }, p.name)));
       else if(kind === "date") ctrl = h("input", { type: "date", id: "fm-" + f, value: a[f] || "" });
-      else ctrl = h("input", { type: "text", id: "fm-" + f, class: kind === "num" ? "num" : null, value: kind === "num" ? (a[f] ? fmtNum(a[f], 4) : "") : (a[f] == null ? "" : a[f]) });
+      else ctrl = h("input", { type: "text", id: "fm-" + f, class: kind === "num" ? "num" : null, value: kind === "num" ? editNum(a[f]) : (a[f] == null ? "" : a[f]) });
       return h("div", { class: "field" }, h("label", { for: "fm-" + f }, label), ctrl);
     })),
     title === "평가 정보" ? h("div", { class: "note", id: "fmModeDesc", style: { marginTop: "6px" } }) : null,
@@ -585,21 +606,26 @@ function runTrend(){
   const chg = r.asset.at(-1) - r.asset[0];
   status("추정 시계열 · 기간 변동 " + fmtWon(chg) + " (" + fmtPct(r.asset[0] ? chg / r.asset[0] * 100 : null) + ")");
 }
+/** 한 종목의 일별 시세를 이어 받는다. 받은 범위는 봉투가 아니라 이 기기의 meta 에 적는다 —
+ *  공개 시세는 기기마다 따로 쌓이므로, 다른 기기가 받은 범위를 믿으면 빈 채로 남는다. */
+async function pullHistory(a, years, got){
+  const key = priceKey(a);
+  const r = await pullSeries(from => api.history(a.market || "KR", a.code, from), got[key], { today: todayISO(), years });
+  r.rows.forEach(([d, p]) => putHist(key, d, p));
+  got[key] = r.got;
+  return r;
+}
+const histGot = async () => (await Store.getMeta(S.hh.id)).hist || {};
 async function fetchAllHistory(){
   const list = active().filter(a => a.mode === "AUTO" && a.code);
-  const years = parseFloat($("#trYears").value) || 3;
+  const years = parseFloat($("#trYears").value) || 3, got = await histGot();
   let ok = 0, fail = 0;
   const res = await pool(list, async (a, i) => {
     progress(i + 1, list.length); status("일별 시세 " + (i + 1) + "/" + list.length + " · " + a.name);
-    const key = priceKey(a), have = Object.keys(S.db.hist[key] || {}).sort();
-    const from = have.length ? addDays(have.at(-1), 1) : addDays(todayISO(), -Math.round(365 * years));   // 증분 수신
-    if(from > todayISO()) return 0;
-    const r = await api.history(a.market || "KR", a.code, from);
-    r.rows.forEach(([d, p]) => putHist(key, d, p));
-    return r.rows.length;
+    return (await pullHistory(a, years, got)).rows.length;
   }, 4);
   res.forEach(r => r.ok ? ok++ : fail++);
-  progress(0, 0); save(); status("일별 시세 수신 — 성공 " + ok + " / 실패 " + fail); runTrend();
+  progress(0, 0); await save(); await Store.setMeta(S.hh.id, { hist: got }); status("일별 시세 수신 — 성공 " + ok + " / 실패 " + fail); runTrend();
 }
 function saveSnapshot(){
   const detail = {}; groupSum(S.rows, "cat").forEach(g => detail[g.k] = Math.round(g.value));
@@ -719,7 +745,7 @@ function importJson(file){
       if(!d || (!Array.isArray(d.assets) && !(d.ledger && Array.isArray(d.ledger.entries)))) throw new Error("형식이 올바르지 않습니다");
       if(!confirm("현재 데이터에 백업 파일을 병합합니다 (같은 id는 최신 쪽). 계속할까요?")) return;
       await exportJson({ quiet: true });                       // 되돌릴 수 있게 현재 상태를 먼저 내려받는다
-      S.db = Store.merge(Store.migrate(d), S.db);
+      S.db = Store.merge(Store.reuseImportedIds(Store.migrate(d), S.db), S.db);
       await save({ syncNow: true }); boot2(); status("불러오기 완료 — 자산 " + S.db.assets.length + "건 · 가계부 " + S.db.ledger.entries.length + "건");
     }catch(e){ alert("불러오기 실패: " + e.message); }
   };
@@ -769,10 +795,8 @@ function bind(){
   $("#btnDtFetch").addEventListener("click", async () => {
     const a = byId($("#dtSel").value); if(!a) return;
     status(a.name + " 일별 시세 받는 중…");
-    try{ const key = priceKey(a), have = Object.keys(S.db.hist[key] || {}).sort();
-      const from = have.length ? addDays(have.at(-1), 1) : addDays(todayISO(), -Math.round(365 * Math.max(parseFloat($("#dtRange").value), 1)));
-      const r = await api.history(a.market || "KR", a.code, from); r.rows.forEach(([d, p]) => putHist(key, d, p));
-      save(); renderDetail(); status(a.name + " 일별 시세 " + r.rows.length + "일 추가" + (r.cached ? " (서버 캐시)" : ""));
+    try{ const got = await histGot(), r = await pullHistory(a, Math.max(parseFloat($("#dtRange").value), 1), got);
+      await save(); await Store.setMeta(S.hh.id, { hist: got }); renderDetail(); status(a.name + " 일별 시세 " + r.rows.length + "일 받음" + (r.cached ? " (서버 캐시)" : ""));
     }catch(e){ status("일별 시세 실패: " + e.message); }
   });
   $("#tblRe").addEventListener("click", e => { const tr = e.target.closest("tr[data-id]"); if(!tr) return;
@@ -796,40 +820,45 @@ function bind(){
   $("#btnWipe").addEventListener("click", async () => { if(!confirm("이 가구의 모든 자산·거래·시세이력·가계부를 삭제합니다. 서버 봉투도 빈 상태로 덮어씁니다. 계속할까요?")) return;
     const t = Date.now(); S.db.assets.forEach(a => S.db.tomb["assets:" + a.id] = t); S.db.trades.forEach(x => S.db.tomb["trades:" + x.id] = t);
     for(const c of ["entries", "recurring", "events"]) S.db.ledger[c].forEach(x => S.db.tomb["ledger." + c + ":" + x.id] = t);
-    S.db = { ...Store.EMPTY(), set: S.db.set, tomb: S.db.tomb, seq: S.db.seq }; await save({ syncNow: true }); boot2(); status("전체 삭제 완료"); });
+    S.db = { ...Store.EMPTY(), set: S.db.set, tomb: S.db.tomb, seq: S.db.seq };
+    await Store.setMeta(S.hh.id, { hist: undefined }); await save({ syncNow: true }); boot2(); status("전체 삭제 완료"); });
   $("#mask").addEventListener("click", e => { if(e.target.id === "mask") closeModal(); });
   document.addEventListener("keydown", e => { if(e.key === "Escape" && $("#mask").classList.contains("on")) closeModal(); });
   window.addEventListener("online", () => { S.online = true; syncUp(); });
   window.addEventListener("offline", () => { S.online = false; S.offline = true; paintStore(); });
-  window.addEventListener("beforeunload", e => { if(S.dirty && S.syncing) e.preventDefault(); });
+  window.addEventListener("beforeunload", e => { if(S.dirty && S.syncing && S.key) e.preventDefault(); });
 }
 function boot2(){ renderQuickAdd(); renderSettings(); renderAll(); showTab(S.db.set.tab || "dash"); }
 
 /* ── 잠금 화면 ────────────────────────────────────────────────────────── */
-function askPassphrase({ first }){
+function askPassphrase({ first, msg = "" }){
   return new Promise(res => {
     const L = $("#lock"); L.hidden = false;
-    $("#lockPw2Wrap").hidden = !first;
-    $("#lockMsg").textContent = first
-      ? "이 가구의 데이터 잠금 암호를 처음 정합니다. 가족과 공유할 암호를 고르세요. 서버는 이 암호를 알지 못하므로 잃어버리면 복구할 수 없습니다."
-      : "데이터 잠금 암호를 입력하세요. 이 기기에 기억됩니다.";
-    $("#lockPw").focus();
+    const show = (err, wipe) => {
+      if(wipe) $("#lockPw").value = $("#lockPw2").value = "";
+      $("#lockPw2Wrap").hidden = !first;
+      $("#lockMsg").textContent = first
+        ? "이 가구의 데이터 잠금 암호를 처음 정합니다. 가족과 공유할 암호를 고르세요. 서버는 이 암호를 알지 못하므로 잃어버리면 복구할 수 없습니다."
+        : "데이터 잠금 암호를 입력하세요. 이 기기에 기억됩니다.";
+      $("#lockErr").textContent = err; $("#lockGo").disabled = false;
+      $("#lockPw").focus();
+    };
+    show(msg, true);
     const go = async () => {
       const pw = $("#lockPw").value; $("#lockErr").textContent = "";
       if(pw.length < 8){ $("#lockErr").textContent = "8자 이상"; return; }
       if(first && pw !== $("#lockPw2").value){ $("#lockErr").textContent = "확인 암호가 다릅니다"; return; }
       $("#lockGo").disabled = true; $("#lockErr").textContent = "키 생성 중 (600,000회 반복)…";
       try{
-        const key = await Store.unlock(S.hh.id, pw, { kdfSalt: S.hh.kdfSalt, verifier: S.hh.verifier });
-        if(first){
-          const v = await Store.newVerifier(key, S.hh.kdfSalt);
-          S.hh.verifier = v;
+        const key = await Store.unlock(S.hh.id, pw, { kdfSalt: S.hh.kdfSalt, verifier: S.hh.verifier }, async k => {
           // 오프라인이면 등록을 미뤘다가 다시 연결될 때 올린다
-          if(S.offline) S.pendingVerifier = v;
-          else await api.household.setVerifier(S.hh.id, v);
-        }
+          S.hh.verifier = S.offline ? await Store.newVerifier(k, S.hh.kdfSalt) : await claim(k);
+        });
         L.hidden = true; res(key);
-      }catch(e){ $("#lockErr").textContent = e.message; $("#lockGo").disabled = false; }
+      }catch(e){
+        if(e.taken){ first = false; S.hh.verifier = e.verifier; }
+        show(e.status === 403 ? "가구 소유자가 먼저 잠금 암호를 정해야 합니다" : e.message, e.taken);
+      }
     };
     $("#lockGo").onclick = go;
     $("#lockPw").onkeydown = $("#lockPw2").onkeydown = e => { if(e.key === "Enter") go(); };
@@ -860,6 +889,7 @@ async function boot(){
 
   S.key = await Store.storedKey(S.hh.id);
   if(!S.key) S.key = await askPassphrase({ first: !S.hh.verifier });
+  else if(!S.offline) await settleKey();
 
   const local = await Store.loadLocal(S.hh.id);
   S.db = local || Store.EMPTY();

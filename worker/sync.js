@@ -91,9 +91,19 @@ export async function putVault(db, householdId, userId, { baseVersion, envelope 
   return { status: 200, version: next };
 }
 
+/**
+ * 잠금 암호 검증기 등록 — 비어 있을 때 한 번만. 두 기기가 '처음 정하기' 화면에서 서로 다른 암호를 넣었을 때
+ * 나중 것이 덮어쓰면, 먼저 정한 암호로 잠근 금고를 새 기기에서 그 암호로 열 수 없게 된다.
+ * 409 가 아니라 412 인 이유: app/api.js 는 409 를 예외로 던지지 않는다(봉투 재시도용). 새로고침하지 않은
+ * 옛 화면이 거절을 성공으로 알고 자기 암호로 금고를 잠그면 안 된다.
+ */
 export async function setVerifier(db, householdId, verifier){
-  await db.prepare("UPDATE households SET verifier = ? WHERE id = ?")
-          .bind(JSON.stringify(verifier), householdId).run();
+  const r = await db.prepare("UPDATE households SET verifier = ? WHERE id = ? AND verifier IS NULL")
+                    .bind(JSON.stringify(verifier), householdId).run();
+  if(r.meta && r.meta.changes === 1) return { status: 200, ok: true };
+  const cur = await db.prepare("SELECT verifier FROM households WHERE id = ?").bind(householdId).first();
+  return { status: 412, error: "다른 기기에서 먼저 잠금 암호를 정했습니다. 새로고침한 뒤 그 암호로 여세요",
+           verifier: cur && cur.verifier ? JSON.parse(cur.verifier) : null };
 }
 
 export async function invite(db, householdId, byUserId, email, role = "editor"){

@@ -48,6 +48,14 @@ export function fmtNum(v, d = 0){
   const n = Number(v) || 0;
   return n.toLocaleString("ko-KR", { maximumFractionDigits: d, minimumFractionDigits: 0 });
 }
+/** 입력 칸에 채울 숫자. 저장할 때 칸의 글자를 다시 읽으므로 fmtNum 처럼 자릿수를 줄이면 안 된다 —
+ *  건드리지 않은 칸까지 잘린 값으로 저장된다. pnum 으로 되읽으면 언제나 같은 수가 나온다. */
+export function editNum(v){
+  const n = Number(v) || 0;
+  if(!n) return "";
+  const t = fmtNum(n, 20);
+  return pnum(t) === n ? t : String(n);
+}
 export function fmtWon(v, withUnit = true){
   if(v == null) return "—";
   const n = Number(v) || 0, s = n < 0 ? "-" : "", a = Math.abs(n);
