@@ -194,7 +194,8 @@ export function reuseImportedIds(d, cur){
 /** 두 DB를 병합. id 기준, updatedAt이 최신인 쪽. 삭제는 tomb(묘비)로 전파. */
 export function merge(local, remote){
   const out = EMPTY();
-  const tomb = { ...(remote.tomb || {}), ...(local.tomb || {}) };
+  const tomb = { ...(remote.tomb || {}) };          // 같은 것을 두 기기가 지웠으면 나중 시각. 로컬 것을 쓰면 기기마다 달라진다
+  for(const k in (local.tomb || {})) tomb[k] = Math.max(tomb[k] || 0, local.tomb[k]);
   for(const coll of ["assets", "trades"]){
     const m = new Map();
     for(const x of (remote[coll] || [])) m.set(x.id, x);

@@ -57,6 +57,12 @@ describe("병합 — id·updatedAt 기준, 삭제는 묘비로", () => {
     const b = base({ assets: [{ id: 1, name: "다시 만듦", updatedAt: 400 }] });
     assert.equal(merge(a, b).assets.length, 1);
   });
+  test("같은 항목을 두 번 지웠으면 나중 묘비가 남는다 — 그 사이 고친 것도 양쪽에서 지워진다 (회귀)", () => {
+    // 로컬 묘비를 쓰던 때는 먼저 지운 기기에만 항목이 남고, 두 기기가 서로 자기 묘비로 계속 덮어 올렸다
+    const a = base({ tomb: { "assets:1": 300 }, assets: [{ id: 1, name: "그 뒤 고침", updatedAt: 400 }] });
+    const b = base({ tomb: { "assets:1": 500 } });
+    for(const out of [merge(a, b), merge(b, a)]){ assert.equal(out.assets.length, 0); assert.equal(out.tomb["assets:1"], 500); }
+  });
   test("가계부도 같은 규칙을 따른다", () => {
     const e = (id, memo, t) => ({ id, date: "2026-01-01", amount: 1000, kind: "expense",
       cat: "식비", sub: "마트", memo, updatedAt: t });
