@@ -2,7 +2,7 @@
  *  app/core/* 는 tools/build.js 가 core/ 에서 복사하므로 npm test 가 먼저 build 를 돌린다. */
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { merge, migrate, newId, applySync, reuseImportedIds, claimVerifier, newVerifier, EMPTY, emptyLedger } from "./store.js";
+import { merge, migrate, sync, newId, applySync, reuseImportedIds, claimVerifier, newVerifier, EMPTY, emptyLedger } from "./store.js";
 import { sample } from "./sample.js";
 import { resolveLoanLinks } from "./core/aggregate.js";
 import { quantityAt } from "./core/timeseries.js";
@@ -299,8 +299,9 @@ describe("잠금 암호 검증기 — 금고와 다른 암호로 등록되지 �
   const keys = Promise.all(["original-pass-A", "different-pass-B"].map(p => deriveKey(p, kdfSalt, 1000)));
   /** worker/sync.js 와 같은 규칙의 서버: 검증기는 비어 있을 때만 받는다 */
   const server = ({ verifier = null, envelope = null, role = "owner" } = {}) => {
-    const st = { verifier, envelope, sets: 0 };
-    st.api = { vault: { get: async () => ({ version: st.envelope ? 1 : 0, envelope: st.envelope }) },
+    const st = { verifier, envelope, sets: 0, puts: 0 };
+    st.api = { vault: { get: async () => ({ version: st.envelope ? 1 : 0, envelope: st.envelope }),
+                        put: async (_, v, env) => { st.puts++; st.envelope = env; return { status: 200, version: v + 1 }; } },
       household: { setVerifier: async (_, v) => { st.sets++;
         if(role !== "owner") throw Object.assign(new Error("권한이 없습니다"), { status: 403 });
         if(st.verifier) throw Object.assign(new Error("먼저 정했습니다"), { status: 412, data: { verifier: st.verifier } });
@@ -343,6 +344,25 @@ describe("잠금 암호 검증기 — 금고와 다른 암호로 등록되지 �
     const [A] = await keys;
     await assert.rejects(claim(server({ role: "editor" }), A), e => e.status === 403);
     assert.equal(await claim(server({ role: "editor", envelope: await vault(A) }), A), null);
+  });
+
+  /** 올린 횟수와 오류. IndexedDB 가 없어 업로드 뒤의 기록은 실패한다 — 여기서는 PUT 이 나갔는지만 본다 */
+  const upload = async (st, key, verifier) => { const err = await sync({ api: st.api, householdId: "h", key, kdfSalt, verifier,
+    local: base({ assets: [{ id: 1, name: "집", updatedAt: 1 }] }), today: "2026-12-25" }).then(() => null, e => e); return { puts: st.puts, err }; };
+  test("빈 금고에는 등록된 검증기를 여는 키로만 올린다 — 아니면 어느 암호로도 못 여는 가구가 된다", async () => {
+    const [A, B] = await keys, v = await newVerifier(A, kdfSalt);
+    for(const [key, verifier] of [[B, v], [B, null], [B, undefined]]){
+      const st = server({ verifier: v }), r = await upload(st, key, verifier);
+      assert.equal(r.puts, 0, "확인되지 않은 키로 올렸다"); assert.match(r.err.message, /확인하지 못해 올리지 않았습니다/);
+    }
+    const st = server({ verifier: v });
+    assert.equal((await upload(st, A, v)).puts, 1);
+    assert.ok(await open(A, st.envelope));
+  });
+  test("이미 올라간 금고는 그것을 여는 키면 검증기를 몰라도 올리고, 못 여는 키면 올리지 않는다", async () => {
+    const [A, B] = await keys;
+    assert.equal((await upload(server({ envelope: await vault(A) }), A, null)).puts, 1);
+    assert.equal((await upload(server({ envelope: await vault(A) }), B, await newVerifier(B, kdfSalt))).puts, 0);
   });
 });
 

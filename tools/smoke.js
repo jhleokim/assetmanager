@@ -6,6 +6,7 @@ import { readFile, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join, extname } from "node:path";
 import { existsSync, readdirSync } from "node:fs";
+import { deriveKey, makeVerifier, open } from "../core/crypto.js";
 
 const require = createRequire(import.meta.url);
 const pwPath = process.env.PW_CORE || "playwright-core";
@@ -23,7 +24,8 @@ function findChrome(root){
 }
 
 /* ── 가짜 API ─────────────────────────────────────────────────────────── */
-const state = { version: 0, envelope: null, verifier: null, puts: [], down: false, putDelay: 0, histFrom: [] };
+const state = { version: 0, envelope: null, verifier: null, puts: [], down: false, putDelay: 0, getDelay: 0, getFail: 0, histFrom: [] };
+const SALT = "c2FsdHNhbHRzYWx0c2FsdA==";
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".json": "application/json" };
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
@@ -32,8 +34,11 @@ const server = http.createServer(async (req, res) => {
   if(url.pathname.startsWith("/api/")){
     if(state.down){ res.writeHead(503, { "content-type": "application/json" }); res.end('{"error":"서버 점검"}'); return; }
     if(url.pathname === "/api/me") return send(200, { user: { id: "u1", email: "test@example.com", name: "test" },
-      households: [{ id: "h1", name: "테스트 가족", role: "owner", kdfSalt: "c2FsdHNhbHRzYWx0c2FsdA==", verifier: state.verifier }] });
-    if(url.pathname === "/api/vault" && req.method === "GET") return send(200, { version: state.version, envelope: state.envelope });
+      households: [{ id: "h1", name: "테스트 가족", role: "owner", kdfSalt: SALT, verifier: state.verifier }] });
+    if(url.pathname === "/api/vault" && req.method === "GET"){
+      if(state.getDelay) await new Promise(r => setTimeout(r, state.getDelay));
+      if(state.getFail){ state.getFail--; return send(500, { error: "일시 오류" }); }
+      return send(200, { version: state.version, envelope: state.envelope }); }
     if(url.pathname === "/api/vault" && req.method === "PUT"){ const b = await body(); state.puts.push(b);
       if(b.baseVersion !== state.version) return send(409, { error: "conflict", version: state.version });
       state.version++; state.envelope = b.envelope; const version = state.version;
@@ -377,6 +382,34 @@ try{
   check("입력칸이 화면에 맞게 줄어든다", m.amtW > 80 && m.amtW < 200, Math.round(m.amtW) + "px");
   check("빠른 입력이 여러 줄로 쌓인다", m.rows >= 3, m.rows + "줄");
   await page.setViewportSize({ width: 1280, height: 720 });
+
+  /* 다른 기기가 암호만 등록하고 아직 올리지 못한 가구. 오프라인에서 다른 암호를 정해 둔 기기가 그 빈 금고에 먼저
+     올리면 새 기기에서는 어느 암호로도 열 수 없다 (회귀) */
+  await page.close();
+  Object.assign(state, { version: 0, envelope: null, verifier: null, puts: [] });
+  const page3 = await (await browser.newContext()).newPage();
+  page3.on("pageerror", e => errors.push("기기3 pageerror: " + e.message)); page3.on("dialog", d => d.dismiss());
+  await page3.goto("http://localhost:" + port + "/", { waitUntil: "load" }); await page3.waitForSelector("#lock:not([hidden])", { timeout: 10000 });
+  state.down = true;
+  await page3.reload({ waitUntil: "load" }); await page3.waitForSelector("#lock:not([hidden])", { timeout: 20000 });
+  await page3.fill("#lockPw", "phone-secret-2026"); await page3.fill("#lockPw2", "phone-secret-2026"); await page3.click("#lockGo");
+  await page3.waitForFunction(() => document.querySelector("#lock").hidden, null, { timeout: 30000 });
+  await page3.click("#nav-ledger"); await lgAddOn(page3, "폰 오프라인"); await page3.click("#nav-set");
+  const familyKey = await deriveKey("family-secret-2026", SALT); state.verifier = await makeVerifier(familyKey, SALT);
+  state.down = false; state.getDelay = 400;
+  await page3.click("#btnSync"); await page3.waitForTimeout(200); await page3.click("#btnSync");     // 키를 확인하는 동안 한 번 더 불린다
+  const asked = await page3.waitForSelector("#lock:not([hidden])", { timeout: 5000 }).then(() => true, () => false);
+  await page3.waitForTimeout(800);
+  check("다시 연결되면 올리기 전에 먼저 정한 암호를 묻는다", asked && !state.puts.length && !(await page3.isVisible("#lockPw2")), "PUT " + state.puts.length + "회");
+  state.getDelay = 0; state.getFail = 2;                         // 부팅 때도 첫 동기화 때도 확인에 실패한다
+  await page3.reload({ waitUntil: "load" });
+  await page3.waitForFunction(() => /동기화됨|실패/.test(document.querySelector("#syncMsg").textContent), null, { timeout: 15000 });
+  check("키를 확인하지 못했으면 빈 금고에 올리지 않는다", !state.puts.length && /올리지 않았습니다/.test(await page3.textContent("#syncMsg")), await page3.textContent("#syncMsg"));
+  await page3.click("#nav-set"); await page3.click("#btnSync"); await page3.waitForSelector("#lock:not([hidden])", { timeout: 5000 });
+  await page3.fill("#lockPw", "family-secret-2026"); await page3.click("#lockGo");
+  await page3.waitForFunction(() => /동기화됨/.test(document.querySelector("#syncMsg").textContent), null, { timeout: 30000 });
+  const first = await open(familyKey, state.puts[0].envelope).catch(() => null);
+  check("그 암호를 넣으면 이 기기의 기록이 그 암호로 잠겨 올라간다", !!first && first.ledger.entries.some(e => e.memo === "폰 오프라인"));
 
   check("페이지 오류 없음", errors.length === 0, errors.slice(0, 3).join(" | "));
 }catch(e){ check("예외 없이 완료", false, e.message); errors.forEach(x => console.log("   ", x)); }

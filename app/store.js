@@ -244,11 +244,18 @@ export function merge(local, remote){
  *  3) 봉투가 D1 한 칸 한도에 맞는지 실제로 재고, 넘으면 오래된 시세를 솎아 다시 잰다
  *  4) 서버와 다르면 올림 (409면 다시 병합해 재시도)
  *
+ *  빈 금고에 처음 올리는 봉투는 그 가구의 암호를 굳힌다. 그래서 서버에 등록된 검증기(verifier)를 여는 것으로 확인된
+ *  키가 아니면 올리지 않는다. 확인하지 못한 채 올리면 검증기와 금고가 서로 다른 암호로 잠겨 새 기기에서는 아무도
+ *  못 연다. 이미 봉투가 있으면 그것을 열어야 병합할 수 있으므로 따로 볼 것이 없다.
+ *
  *  공개 시세는 봉투에 넣지 않는다 (core/vault.vaultBody). 서버에서 다시 받을 수 있는 데이터가
  *  한도를 잡아먹어 정작 복구 불가능한 가계부·자산이 안 올라가는 일을 막는다.
  */
-export async function sync({ api, householdId, key, kdfSalt, local, today }){
+export async function sync({ api, householdId, key, kdfSalt, verifier, local, today }){
   const remote = await api.vault.get(householdId);
+  if(!remote.envelope && !(verifier && await opens(key, verifier)))
+    throw new Error("잠금 암호가 이 가구의 것인지 확인하지 못해 올리지 않았습니다. 기록은 이 기기에 그대로 있습니다 — "
+      + "잠시 뒤 [지금 동기화]를 다시 누르세요. 소유자가 아직 암호를 정하지 않은 가구라면 소유자가 먼저 정해야 합니다");
   let base = remote.version, remoteDb = null;
   if(remote.envelope) remoteDb = migrate(await open(key, remote.envelope));
 

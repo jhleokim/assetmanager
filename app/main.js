@@ -25,8 +25,8 @@ const S = {
   quotes: {}, quoteAt: {}, fx: { USD: 1380 }, idx: {}, quoteErrs: {},
   rows: [], tot: null, links: new Map(),
   sel: { asset: null, cat: null, re: null }, sort: { f: null, dir: 1 },
-  deals: [], reSummary: null, online: true, syncing: false, dirty: false, rev: 0,
-  offline: false, vaultBytes: 0, households: [], booted: false
+  deals: [], reSummary: null, online: true, syncing: false, again: false, dirty: false, rev: 0,
+  offline: false, settled: false, vaultBytes: 0, households: [], booted: false
 };
 const ctx = () => ({ quotes: S.quotes, fx: S.fx, ref: todayISO(), taxRate: S.db.set.afterTax ? TAX_INTEREST : 0 });
 const status = m => { $("#status").textContent = m; };
@@ -48,12 +48,19 @@ async function save({ syncNow = false } = {}){
   saveTimer = setTimeout(syncUp, syncNow ? 0 : SYNC_DELAY);
 }
 async function syncUp(){
+  if(S.syncing) S.again = true;
   if(!S.key || S.syncing) return;
-  if(S.offline && !(await goOnline())){ syncMsg("오프라인 — 이 기기에만 저장됩니다", true); paintStore(); return; }
-  S.syncing = true; syncMsg("동기화 중…");
+  S.syncing = true; S.again = false;            // 다시 연결하고 키를 맞추는 동안에도 켜 둔다. 겹쳐 불린 것이 맞추기 전의 키로 돌면 안 된다
+  if(S.offline && !(await goOnline())){
+    S.syncing = false; syncMsg("오프라인 — 이 기기에만 저장됩니다", true); paintStore();
+    if(S.again) syncUp();                       // 확인하는 사이에 연결됐다는 신호가 왔을 수 있다
+    return;
+  }
+  if(!S.settled) await settleKey();             // 부팅·재연결 때 확인하지 못했으면 여기서 다시 한다
+  syncMsg("동기화 중…");
   const rev = S.rev;                            // 여기서부터 끝날 때까지 바뀐 것은 이번 봉투에 없을 수 있다
   try{
-    const r = await Store.sync({ api, householdId: S.hh.id, key: S.key, kdfSalt: S.hh.kdfSalt,
+    const r = await Store.sync({ api, householdId: S.hh.id, key: S.key, kdfSalt: S.hh.kdfSalt, verifier: S.hh.verifier,
                                  local: S.db, today: todayISO() });
     S.db = Store.applySync(S.db, r, { today: todayISO() });
     S.dirty = S.rev !== rev; S.vaultBytes = r.bytes || S.vaultBytes;
@@ -88,10 +95,11 @@ const claim = key => Store.claimVerifier({ api, householdId: S.hh.id, key, kdfSa
 async function settleKey(){
   try{ S.hh.verifier = await claim(S.key); }
   catch(e){
-    if(!e.verifier) return;                     // 권한 없음·일시 오류. 다음에 열 때 다시 한다
+    if(!e.verifier) return;                     // 권한 없음·일시 오류. 다음 동기화 때 다시 한다
     S.key = null;
     S.key = await askPassphrase({ first: false, msg: e.message });
   }
+  S.settled = true;
 }
 function syncMsg(m, err){ const n = $("#syncMsg"); n.textContent = m; n.className = "sync" + (err ? " err" : ""); }
 async function paintStore(){
@@ -818,7 +826,7 @@ function bind(){
   document.addEventListener("keydown", e => { if(e.key === "Escape" && $("#mask").classList.contains("on")) closeModal(); });
   window.addEventListener("online", () => { S.online = true; syncUp(); });
   window.addEventListener("offline", () => { S.online = false; S.offline = true; paintStore(); });
-  window.addEventListener("beforeunload", e => { if(S.dirty && S.syncing) e.preventDefault(); });
+  window.addEventListener("beforeunload", e => { if(S.dirty && S.syncing && S.key) e.preventDefault(); });
 }
 function boot2(){ renderQuickAdd(); renderSettings(); renderAll(); showTab(S.db.set.tab || "dash"); }
 
