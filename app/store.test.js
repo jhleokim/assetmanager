@@ -2,7 +2,7 @@
  *  app/core/* 는 tools/build.js 가 core/ 에서 복사하므로 npm test 가 먼저 build 를 돌린다. */
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { merge, migrate, newId, applySync, EMPTY, emptyLedger } from "./store.js";
+import { merge, migrate, newId, applySync, reuseImportedIds, EMPTY, emptyLedger } from "./store.js";
 import { sample } from "./sample.js";
 import { resolveLoanLinks } from "./core/aggregate.js";
 import { quantityAt } from "./core/timeseries.js";
@@ -191,6 +191,34 @@ describe("새 항목 id — 두 기기가 따로 만들어도 겹치지 않는�
     assert.equal(quantityAt(by("삼성전자"), "2025-04-01", out.trades).qty, 60, "거래 3건이 그 자산에 붙어 있다");
     assert.deepEqual(expandRecurring(out.ledger.recurring, "2026-12", out.ledger.settings, out.ledger.entries, out.ledger.skipped), [],
       "이미 만든 규칙·건너뛴 옛 규칙을 다시 만들지 않는다");
+  });
+});
+
+describe("디어나 가계부 가져오기 — 옛 도구로 들어온 항목과 이어진다", () => {
+  const e = (id, date, memo, o = {}) => ({ id, date, amount: 10000, kind: "expense", cat: "식비", sub: "마트", memo, method: "신용카드", tag: "", fund: false, updatedAt: 1, ...o });
+  const rule = (id, amount) => ({ id, name: "관리비", amount, cat: "고정지출", sub: "주거비", day: 10, method: "", memo: "", active: true, updatedAt: 1 });
+  const db = (entries, recurring = []) => base({ ledger: { ...emptyLedger(), entries, recurring } });
+  const NEW = 2 ** 48;                                     // 새 도구가 매기는 자리
+  const load = (d, cur) => merge(reuseImportedIds(migrate(d), cur), cur);
+
+  test("덮어써져 사라졌던 작년 파일을 다시 가져오면 되살아나고, 올해 것은 두 번 들어가지 않는다", () => {
+    const cur = db([e(10000001, "2026-01-01", "장보기"), e(10000002, "2026-01-02", "장보기")], [rule(10000003, 160000)]);
+    const y26 = db([e(NEW + 1, "2026-01-01", "장보기"), e(NEW + 2, "2026-01-02", "장보기")], [rule(NEW + 3, 160000)]);
+    const y25 = db([e(NEW + 4, "2025-01-01", "장보기"), e(NEW + 5, "2025-01-02", "장보기")], [rule(NEW + 6, 150000)]);
+    const out = load(y25, load(y26, cur));
+    assert.deepEqual(out.ledger.entries.map(x => x.date).sort(), ["2025-01-01", "2025-01-02", "2026-01-01", "2026-01-02"]);
+    assert.deepEqual(out.ledger.recurring.map(x => x.amount).sort(), [150000, 160000]);
+    assert.equal(load(y25, load(y26, out)).ledger.entries.length, 4, "몇 번을 다시 가져와도 그대로");
+  });
+  test("똑같은 줄이 둘이면 하나씩 짝짓는다", () => {
+    const cur = db([e(10000001, "2026-01-01", "커피"), e(10000002, "2026-01-01", "커피")]);
+    const out = load(db([e(NEW + 1, "2026-01-01", "커피"), e(NEW + 2, "2026-01-01", "커피"), e(NEW + 3, "2026-01-01", "커피")]), cur);
+    assert.equal(out.ledger.entries.length, 3);
+  });
+  test("직접 적은 항목이나 보통 백업은 내용이 같아도 합치지 않는다", () => {
+    const typed = newId();
+    assert.equal(load(db([e(NEW + 1, "2026-01-01", "커피")]), db([e(5, "2026-01-01", "커피"), e(typed, "2026-01-01", "커피")])).ledger.entries.length, 3);
+    assert.equal(load(db([e(typed, "2026-01-01", "커피")]), db([e(10000001, "2026-01-01", "커피")])).ledger.entries.length, 2);
   });
 });
 

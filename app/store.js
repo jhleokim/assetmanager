@@ -150,6 +150,18 @@ export async function newVerifier(key, kdfSalt){ return makeVerifier(key, kdfSal
 /* ── 동기화 ───────────────────────────────────────────────────────────── */
 const newer = (a, b) => (a.updatedAt || 0) >= (b.updatedAt || 0) ? a : b;
 
+/** 옛 가져오기 도구(v1.3.1 이하)는 파일마다 10,000,001 번부터 id 를 매겼다. 그때 들어온 항목을 새 도구로
+ *  다시 가져오면 id 가 달라 두 번 들어간다. 내용이 같은 옛 항목이 있으면 그 id 를 이어 쓴다. */
+export function reuseImportedIds(d, cur){
+  const key = x => JSON.stringify([x.date, x.day, x.amount, x.cat, x.sub, x.name || "", x.memo || "", x.method || "", x.tag || ""]);
+  for(const coll of ["entries", "recurring"]){
+    const old = new Map();
+    for(const x of cur.ledger[coll]) if(x.id > 1e7 && x.id < 2 ** 33) old.set(key(x), [...(old.get(key(x)) || []), x.id]);
+    for(const x of d.ledger[coll]) if(x.id >= 2 ** 48 && x.id < 2 ** 49) x.id = (old.get(key(x)) || []).shift() ?? x.id;
+  }
+  return d;
+}
+
 /** 두 DB를 병합. id 기준, updatedAt이 최신인 쪽. 삭제는 tomb(묘비)로 전파. */
 export function merge(local, remote){
   const out = EMPTY();

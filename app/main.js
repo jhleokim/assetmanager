@@ -729,7 +729,7 @@ function importJson(file){
       if(!d || (!Array.isArray(d.assets) && !(d.ledger && Array.isArray(d.ledger.entries)))) throw new Error("형식이 올바르지 않습니다");
       if(!confirm("현재 데이터에 백업 파일을 병합합니다 (같은 id는 최신 쪽). 계속할까요?")) return;
       await exportJson({ quiet: true });                       // 되돌릴 수 있게 현재 상태를 먼저 내려받는다
-      S.db = Store.merge(Store.migrate(d), S.db);
+      S.db = Store.merge(Store.reuseImportedIds(Store.migrate(d), S.db), S.db);
       await save({ syncNow: true }); boot2(); status("불러오기 완료 — 자산 " + S.db.assets.length + "건 · 가계부 " + S.db.ledger.entries.length + "건");
     }catch(e){ alert("불러오기 실패: " + e.message); }
   };

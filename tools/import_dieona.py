@@ -4,6 +4,7 @@
 사용:  python3 tools/import_dieona.py 가계부.xlsx > ledger.json
        python3 tools/import_dieona.py 가계부.xlsx --sample   # '월별시트 샘플페이지'도 읽는다 (검증용)
 결과 JSON은 앱 [설정] → [JSON 불러오기]로 병합한다 (같은 id는 최신 쪽, 나머지는 합집합).
+id 는 내용으로 정하므로 해마다 다른 파일을 차례로 가져와도 겹치지 않고, 같은 파일을 다시 가져와도 두 번 들어가지 않는다.
 
 옮기는 것
   설정        지출방법(C2:L2) · 시작 년/월/일(C3,E3,G3) · 대분류/소분류(B6:Q29)
@@ -12,7 +13,7 @@
   결제일 관리  → 고정지출 규칙 (금액·결제일이 있는 행만)
 검증 규칙은 템플릿과 같다: 날짜·금액·대분류·소분류 중 하나라도 비면 그 행은 버린다 (stderr에 개수 표시).
 '자산관리'·'통장관리'·'카드 관리' 시트는 옮기지 않는다 — 자산은 이 앱의 [자산 목록]이 담당한다."""
-import sys, json, re, datetime as dt
+import sys, json, re, hashlib, datetime as dt
 try:
     import openpyxl
 except ImportError:
@@ -112,6 +113,19 @@ def guess_sub(name, subs):
         if k in name and v in subs: return v
     return subs[0]
 
+def stamp(items, now):
+    """날짜·금액·분류·내용 등 모든 칸으로 id 를 정한다.
+    순번으로 매기면 파일마다 같은 번호가 나와, 병합할 때 나중 파일이 먼저 가져온 기록을 덮어쓴다.
+    파일 이름이나 줄 번호는 쓰지 않는다 — 다시 내려받으면 이름이 바뀌고, 줄을 끼우면 번호가 밀린다.
+    2^48 ~ 2^49 의 정수. 앱이 매기는 id(app/store.js newId)는 2^49 부터라 서로 겹치지 않는다."""
+    seen = {}
+    for x in items:
+        body = json.dumps(x, ensure_ascii=False, sort_keys=True)
+        seen[body] = seen.get(body, 0) + 1                      # 한 파일에 똑같은 줄이 둘이면 둘 다 남긴다
+        x["id"] = 2 ** 48 + int(hashlib.sha256(f"{body}#{seen[body]}".encode()).hexdigest()[:12], 16)
+        x["updatedAt"] = now
+    return items
+
 def main():
     if len(sys.argv) < 2: sys.exit(__doc__)
     path, want_sample = sys.argv[1], "--sample" in sys.argv
@@ -135,14 +149,10 @@ def main():
         by[FUND_CAT]["subs"] = list(dict.fromkeys(by[FUND_CAT]["subs"] + fund_subs))
     rules = read_recurring(wb["결제일 관리"], by, log) if "결제일 관리" in wb.sheetnames else []
     now = int(dt.datetime.now().timestamp() * 1000)
-    seq = 10_000_000                                            # 앱 id 와 겹치지 않게 큰 수부터 — 병합 시 seq 가 이어진다
-    def stamp(x):
-        nonlocal seq; seq += 1; x["id"] = seq; x["updatedAt"] = now; return x
-    out = {"v": 3, "seq": seq + 1, "assets": [], "trades": [], "hist": {}, "snaps": [], "set": {}, "tomb": {},
+    out = {"v": 3, "seq": 1, "assets": [], "trades": [], "hist": {}, "snaps": [], "set": {}, "tomb": {},
            "ledger": {"settings": {"startDay": max(1, min(28, d)), "methods": methods, "tags": tags or ["소비", "투자", "반성"], "cats": cats,
                                    "budgets": {}, "fundBudgets": fund_budgets, "updatedAt": now},
-                      "entries": [stamp(e) for e in entries + fund_entries], "recurring": [stamp(r) for r in rules], "events": []}}
-    out["seq"] = seq + 1
+                      "entries": stamp(entries + fund_entries, now), "recurring": stamp(rules, now), "events": []}}
     tot = lambda k: sum(e["amount"] for e in out["ledger"]["entries"] if e["kind"] == k and not e["fund"])
     log.append("가져옴: 대분류 %d · 항목 %d (수입 %s / 지출 %s / 저축 %s / 예비비 지출 %s) · 규칙 %d · 시작일 %d일 (%d년 %d월부터)" % (
         len(cats), len(out["ledger"]["entries"]), f"{tot('income'):,}", f"{tot('expense'):,}", f"{tot('saving'):,}",
