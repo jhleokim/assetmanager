@@ -137,15 +137,43 @@ export function newId(now = Date.now()){
 export async function storedKey(householdId){ return kvGet("keys", householdId); }
 export async function forgetKey(householdId){ return kvDel("keys", householdId); }
 
-/** 잠금 암호로 키를 만들어 기기에 보관. 검증기가 있으면 먼저 대조한다. */
-export async function unlock(householdId, passphrase, { kdfSalt, verifier }){
+/** 잠금 암호로 키를 만들어 기기에 보관. 검증기가 있으면 먼저 대조한다.
+ *  처음 정하는 암호면 enroll(key) 이 검증기를 등록한다 — 그게 실패했는데 키만 남으면 새로고침 뒤
+ *  검증기 없는 채로 금고가 올라가므로, 등록이 끝난 뒤에 보관한다. */
+export async function unlock(householdId, passphrase, { kdfSalt, verifier }, enroll){
   if(verifier && !(await checkPassphrase(passphrase, verifier)))
     throw new Error("잠금 암호가 다릅니다");
   const key = verifier ? await deriveKeyFor(passphrase, verifier) : await deriveKey(passphrase, kdfSalt);
+  if(!verifier && enroll) await enroll(key);
   await kvSet("keys", householdId, key);
   return key;
 }
 export async function newVerifier(key, kdfSalt){ return makeVerifier(key, kdfSalt); }
+/** 이 키로 열리는 봉투인가 (검증기도 봉투다) */
+const opens = (key, envelope) => open(key, envelope).then(() => true, () => false);
+
+/**
+ * 이 기기의 키와 가구의 검증기를 맞추고, 가구에 등록된 검증기를 돌려준다. 비어 있으면 등록한다.
+ * 검증기와 금고가 서로 다른 암호로 잠기면 새 기기에서는 어느 암호로도 열 수 없다. 그래서 이미 올라간 금고가
+ * 있으면 그것을 여는 키만 등록하고, 다른 기기가 먼저 정했으면 그쪽을 따른다 (taken 오류 → 그 암호를 묻는다).
+ */
+export async function claimVerifier({ api, householdId, key, kdfSalt, verifier }){
+  if(verifier && await opens(key, verifier)) return verifier;
+  const { envelope } = await api.vault.get(householdId);
+  if(envelope ? await opens(key, envelope) : !verifier){
+    if(verifier) return verifier;               // 검증기가 나중 암호로 덮어써진 옛 가구 — 금고를 여는 이 키를 버리면 안 된다
+    const mine = await makeVerifier(key, kdfSalt);
+    try{ await api.household.setVerifier(householdId, mine); return mine; }
+    catch(e){
+      if(e.status === 403 && envelope) return null;      // 등록은 소유자만 한다. 금고를 여는 키인 것은 확인했다
+      verifier = e.status === 412 && e.data && e.data.verifier;
+      if(!verifier) throw e;
+      if(await opens(key, verifier)) return verifier;    // 앞선 요청의 응답만 잃었거나 같은 암호를 골랐다
+    }
+  }
+  throw Object.assign(new Error(verifier ? "다른 기기에서 먼저 잠금 암호를 정했습니다. 그 암호를 입력하세요"
+    : "이 가구에는 이미 다른 암호로 잠근 금고가 있습니다. 처음 정한 암호를 입력하세요"), { taken: true, verifier });
+}
 
 /* ── 동기화 ───────────────────────────────────────────────────────────── */
 const newer = (a, b) => (a.updatedAt || 0) >= (b.updatedAt || 0) ? a : b;

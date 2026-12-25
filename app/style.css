@@ -127,7 +127,7 @@ pre.io{background:#fff;border:1px solid var(--line);border-radius:6px;padding:8p
   font-size:11px;max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-all}
 
 /* ---------- 앱 추가 ---------- */
-#lock[hidden]{display:none!important}
+#lock[hidden],#lockPw2Wrap[hidden]{display:none!important}
 #lock{position:fixed;inset:0;background:var(--bg);z-index:200;display:flex;align-items:center;justify-content:center;padding:16px}
 #lock .box{max-width:420px;width:100%}
 #lock .bd{display:flex;flex-direction:column;gap:10px}

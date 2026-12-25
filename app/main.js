@@ -26,7 +26,7 @@ const S = {
   rows: [], tot: null, links: new Map(),
   sel: { asset: null, cat: null, re: null }, sort: { f: null, dir: 1 },
   deals: [], reSummary: null, online: true, syncing: false, dirty: false, rev: 0,
-  offline: false, pendingVerifier: null, vaultBytes: 0, households: [], booted: false
+  offline: false, vaultBytes: 0, households: [], booted: false
 };
 const ctx = () => ({ quotes: S.quotes, fx: S.fx, ref: todayISO(), taxRate: S.db.set.afterTax ? TAX_INTEREST : 0 });
 const status = m => { $("#status").textContent = m; };
@@ -77,13 +77,21 @@ async function goOnline(){
     S.households = me.households || [];
     S.hh = S.households.find(x => x.id === S.hh.id) || S.households[0];
     S.offline = false;
-    if(S.pendingVerifier){                      // 오프라인에서 처음 정한 잠금 암호를 이제 등록한다
-      await api.household.setVerifier(S.hh.id, S.pendingVerifier);
-      S.hh.verifier = S.pendingVerifier; S.pendingVerifier = null;
-    }
+    await settleKey();                          // 오프라인에서 처음 정한 잠금 암호를 이제 등록한다
     await Store.saveIdentity({ user: S.me, households: me.households.map(h => h.id === S.hh.id ? S.hh : h) });
     return true;
   }catch{ return false; }
+}
+/** 기기에 남은 키를 가구의 검증기와 맞춘다. 예전에 등록이 실패한 채 비어 있던 검증기도 여기서 채워진다.
+ *  다른 기기가 다른 암호로 먼저 정했으면 그 암호를 묻는다 (이 기기에 적은 것은 IndexedDB 에 그대로 있다). */
+const claim = key => Store.claimVerifier({ api, householdId: S.hh.id, key, kdfSalt: S.hh.kdfSalt, verifier: S.hh.verifier });
+async function settleKey(){
+  try{ S.hh.verifier = await claim(S.key); }
+  catch(e){
+    if(!e.verifier) return;                     // 권한 없음·일시 오류. 다음에 열 때 다시 한다
+    S.key = null;
+    S.key = await askPassphrase({ first: false, msg: e.message });
+  }
 }
 function syncMsg(m, err){ const n = $("#syncMsg"); n.textContent = m; n.className = "sync" + (err ? " err" : ""); }
 async function paintStore(){
@@ -815,30 +823,34 @@ function bind(){
 function boot2(){ renderQuickAdd(); renderSettings(); renderAll(); showTab(S.db.set.tab || "dash"); }
 
 /* ── 잠금 화면 ────────────────────────────────────────────────────────── */
-function askPassphrase({ first }){
+function askPassphrase({ first, msg = "" }){
   return new Promise(res => {
     const L = $("#lock"); L.hidden = false;
-    $("#lockPw2Wrap").hidden = !first;
-    $("#lockMsg").textContent = first
-      ? "이 가구의 데이터 잠금 암호를 처음 정합니다. 가족과 공유할 암호를 고르세요. 서버는 이 암호를 알지 못하므로 잃어버리면 복구할 수 없습니다."
-      : "데이터 잠금 암호를 입력하세요. 이 기기에 기억됩니다.";
-    $("#lockPw").focus();
+    const show = (err, wipe) => {
+      if(wipe) $("#lockPw").value = $("#lockPw2").value = "";
+      $("#lockPw2Wrap").hidden = !first;
+      $("#lockMsg").textContent = first
+        ? "이 가구의 데이터 잠금 암호를 처음 정합니다. 가족과 공유할 암호를 고르세요. 서버는 이 암호를 알지 못하므로 잃어버리면 복구할 수 없습니다."
+        : "데이터 잠금 암호를 입력하세요. 이 기기에 기억됩니다.";
+      $("#lockErr").textContent = err; $("#lockGo").disabled = false;
+      $("#lockPw").focus();
+    };
+    show(msg, true);
     const go = async () => {
       const pw = $("#lockPw").value; $("#lockErr").textContent = "";
       if(pw.length < 8){ $("#lockErr").textContent = "8자 이상"; return; }
       if(first && pw !== $("#lockPw2").value){ $("#lockErr").textContent = "확인 암호가 다릅니다"; return; }
       $("#lockGo").disabled = true; $("#lockErr").textContent = "키 생성 중 (600,000회 반복)…";
       try{
-        const key = await Store.unlock(S.hh.id, pw, { kdfSalt: S.hh.kdfSalt, verifier: S.hh.verifier });
-        if(first){
-          const v = await Store.newVerifier(key, S.hh.kdfSalt);
-          S.hh.verifier = v;
+        const key = await Store.unlock(S.hh.id, pw, { kdfSalt: S.hh.kdfSalt, verifier: S.hh.verifier }, async k => {
           // 오프라인이면 등록을 미뤘다가 다시 연결될 때 올린다
-          if(S.offline) S.pendingVerifier = v;
-          else await api.household.setVerifier(S.hh.id, v);
-        }
+          S.hh.verifier = S.offline ? await Store.newVerifier(k, S.hh.kdfSalt) : await claim(k);
+        });
         L.hidden = true; res(key);
-      }catch(e){ $("#lockErr").textContent = e.message; $("#lockGo").disabled = false; }
+      }catch(e){
+        if(e.taken){ first = false; S.hh.verifier = e.verifier; }
+        show(e.status === 403 ? "가구 소유자가 먼저 잠금 암호를 정해야 합니다" : e.message, e.taken);
+      }
     };
     $("#lockGo").onclick = go;
     $("#lockPw").onkeydown = $("#lockPw2").onkeydown = e => { if(e.key === "Enter") go(); };
@@ -869,6 +881,7 @@ async function boot(){
 
   S.key = await Store.storedKey(S.hh.id);
   if(!S.key) S.key = await askPassphrase({ first: !S.hh.verifier });
+  else if(!S.offline) await settleKey();
 
   const local = await Store.loadLocal(S.hh.id);
   S.db = local || Store.EMPTY();

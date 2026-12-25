@@ -39,7 +39,9 @@ const server = http.createServer(async (req, res) => {
       state.version++; state.envelope = b.envelope; const version = state.version;
       if(state.putDelay) await new Promise(r => setTimeout(r, state.putDelay));           // 느린 업로드 흉내
       return send(200, { version }); }
-    if(url.pathname === "/api/household/verifier"){ state.verifier = await body(); return send(200, { ok: true }); }
+    if(url.pathname === "/api/household/verifier"){ const v = await body();             // worker/sync.js 와 같은 규칙: 한 번만
+      if(state.verifier) return send(412, { error: "다른 기기에서 먼저 정했습니다", verifier: state.verifier });
+      state.verifier = v; return send(200, { ok: true }); }
     if(url.pathname === "/api/quote") return send(200, { quotes: { "KR:005930": { price: 71000, diff: 500, rate: 0.7 }, "KR:360750": { price: 25500 },
       "US:AAPL": { price: 210 }, FX: { USD: 1380 }, "IDX:KOSPI": { price: 2800, diff: 10, rate: 0.36 } }, errors: { "KR:000660": "시세 없음" } });
     if(url.pathname === "/api/history"){ state.histFrom.push(url.searchParams.get("from")); return send(200, { rows: [["2026-08-01", 70000], ["2026-08-15", 70500], ["2026-09-01", 71000]], cached: false }); }
@@ -73,6 +75,11 @@ try{
   await page.goto("http://localhost:" + port + "/", { waitUntil: "load" });
   await page.waitForSelector("#lock:not([hidden])", { timeout: 10000 });
   check("잠금 화면이 먼저 뜬다 (검증기 없음 → 최초 설정)", await page.isVisible("#lockPw2"));
+  /* 두 번째 기기도 같은 때 '처음 정하기' 화면에 있다 */
+  const page2 = await (await browser.newContext()).newPage();
+  page2.on("pageerror", e => errors.push("기기2 pageerror: " + e.message));
+  await page2.goto("http://localhost:" + port + "/", { waitUntil: "load" });
+  await page2.waitForSelector("#lock:not([hidden])", { timeout: 10000 });
   await page.fill("#lockPw", "family-secret-2026"); await page.fill("#lockPw2", "family-secret-2026");
   await page.click("#lockGo");
   await page.waitForFunction(() => document.querySelector("#lock").hidden, null, { timeout: 30000 });   // PBKDF2 600k
@@ -98,6 +105,18 @@ try{
         "v=" + put.envelope.v + " zip=" + put.envelope.zip);
   check("봉투가 D1 한 칸 한도(2MB) 안", JSON.stringify(put.envelope).length < 1_800_000,
         (JSON.stringify(put.envelope).length / 1e6).toFixed(3) + "MB");
+
+  /* 나중 기기가 다른 암호를 '처음 정해도' 먼저 정한 암호와 금고가 그대로다 (회귀) */
+  const firstVerifier = state.verifier;
+  const unlock2 = async pw => { await page2.fill("#lockPw", pw); if(await page2.isVisible("#lockPw2")) await page2.fill("#lockPw2", pw);
+    await page2.click("#lockGo"); await page2.waitForFunction(() => document.querySelector("#lock").hidden || !document.querySelector("#lockGo").disabled, null, { timeout: 30000 }); };
+  await unlock2("other-secret-2026");
+  check("먼저 등록된 검증기가 바뀌지 않는다", state.verifier === firstVerifier);
+  check("나중 기기는 열리지 않고 기존 암호를 묻는다", !(await page2.$eval("#lock", e => e.hidden)) && !(await page2.isVisible("#lockPw2")), await page2.textContent("#lockErr"));
+  await page.waitForFunction(() => /✓ 동기화/.test(document.querySelector("#barStore").textContent), null, { timeout: 15000 });   // 샘플까지 올라간 뒤
+  if(!(await page2.$eval("#lock", e => e.hidden))) await unlock2("family-secret-2026");
+  await page2.waitForFunction(() => document.querySelectorAll("#tblAssets tbody tr[data-id]").length > 10, null, { timeout: 15000 }).catch(() => {});
+  check("먼저 정한 암호로 나중 기기에서 금고가 열린다", (await page2.$$eval("#tblAssets tbody tr[data-id]", r => r.length)) === n);
 
   /* XSS: 자산명에 페이로드 */
   await page.click("#nav-assets");
@@ -276,16 +295,11 @@ try{
         putsBefore + " → " + state.puts.length);
 
   /* 두 기기 — 서로의 입력을 받기 전에 각자 추가한 항목이 모두 남는다 (회귀) */
-  const page2 = await (await browser.newContext()).newPage();
-  page2.on("pageerror", e => errors.push("기기2 pageerror: " + e.message));
-  await page2.goto("http://localhost:" + port + "/", { waitUntil: "load" });
-  await page2.waitForSelector("#lock:not([hidden])", { timeout: 10000 });
-  await page2.fill("#lockPw", "family-secret-2026"); await page2.click("#lockGo");
   const syncNow = async p => { await p.click("#nav-set"); await p.evaluate(() => { document.querySelector("#syncMsg").textContent = ""; });
     await p.click("#btnSync"); await p.waitForFunction(() => /동기화됨/.test(document.querySelector("#syncMsg").textContent), null, { timeout: 20000 }); };
   const memosOf = p => p.$$eval("#lg-month tbody tr[data-id]", r => r.map(x => x.children[3].textContent));
   const lgAddOn = async (p, memo) => { await p.fill("#lq-amt", "1,000"); await p.fill("#lq-memo", memo); await p.press("#lq-memo", "Enter"); await p.waitForTimeout(100); };
-  await page2.waitForFunction(() => /동기화됨/.test(document.querySelector("#syncMsg").textContent), null, { timeout: 30000 });
+  await syncNow(page2);
   await page.click("#nav-ledger"); await page2.click("#nav-ledger");
   for(const m of ["PC-1", "PC-2", "PC-3"]) await lgAddOn(page, m);
   for(const m of ["폰-1", "폰-2", "폰-3"]) await lgAddOn(page2, m);

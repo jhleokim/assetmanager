@@ -2,12 +2,13 @@
  *  app/core/* 는 tools/build.js 가 core/ 에서 복사하므로 npm test 가 먼저 build 를 돌린다. */
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { merge, migrate, newId, applySync, reuseImportedIds, EMPTY, emptyLedger } from "./store.js";
+import { merge, migrate, newId, applySync, reuseImportedIds, claimVerifier, newVerifier, EMPTY, emptyLedger } from "./store.js";
 import { sample } from "./sample.js";
 import { resolveLoanLinks } from "./core/aggregate.js";
 import { quantityAt } from "./core/timeseries.js";
 import { expandRecurring, skipKey } from "./core/ledger.js";
 import { pruneSeries, pruneSnaps } from "./core/vault.js";
+import { deriveKey, seal, open } from "./core/crypto.js";
 
 const base = (o = {}) => ({ ...EMPTY(), ...o });
 const snap = (ts, v) => ({ ts, asset: v, debt: 0, net: v, basis: v, detail: {} });
@@ -219,6 +220,58 @@ describe("디어나 가계부 가져오기 — 옛 도구로 들어온 항목과
     const typed = newId();
     assert.equal(load(db([e(NEW + 1, "2026-01-01", "커피")]), db([e(5, "2026-01-01", "커피"), e(typed, "2026-01-01", "커피")])).ledger.entries.length, 3);
     assert.equal(load(db([e(typed, "2026-01-01", "커피")]), db([e(10000001, "2026-01-01", "커피")])).ledger.entries.length, 2);
+  });
+});
+
+describe("잠금 암호 검증기 — 금고와 다른 암호로 등록되지 않는다 (회귀)", () => {
+  const kdfSalt = "c2FsdHNhbHRzYWx0c2FsdA==";
+  const keys = Promise.all(["original-pass-A", "different-pass-B"].map(p => deriveKey(p, kdfSalt, 1000)));
+  /** worker/sync.js 와 같은 규칙의 서버: 검증기는 비어 있을 때만 받는다 */
+  const server = ({ verifier = null, envelope = null, role = "owner" } = {}) => {
+    const st = { verifier, envelope, sets: 0 };
+    st.api = { vault: { get: async () => ({ version: st.envelope ? 1 : 0, envelope: st.envelope }) },
+      household: { setVerifier: async (_, v) => { st.sets++;
+        if(role !== "owner") throw Object.assign(new Error("권한이 없습니다"), { status: 403 });
+        if(st.verifier) throw Object.assign(new Error("먼저 정했습니다"), { status: 412, data: { verifier: st.verifier } });
+        st.verifier = v; } } };
+    return st;
+  };
+  const claim = (st, key, verifier = null) => claimVerifier({ api: st.api, householdId: "h", key, kdfSalt, verifier });
+  const vault = key => seal(key, { v: 3 }, { salt: kdfSalt });
+
+  test("비어 있으면 등록한다", async () => {
+    const [A] = await keys, st = server();
+    assert.equal(await claim(st, A), st.verifier);
+    assert.equal((await open(A, st.verifier)).check, "assetmanager");
+  });
+  test("두 기기가 함께 '처음 정하기'에 있었으면 나중 기기는 먼저 정한 암호를 묻게 된다", async () => {
+    const [A, B] = await keys, st = server();
+    await claim(st, A);
+    const first = st.verifier;
+    await assert.rejects(claim(st, B), e => e.taken && e.verifier === first && /먼저 잠금 암호를 정했습니다/.test(e.message));
+    assert.equal(st.verifier, first);
+    assert.equal(await claim(st, A), first, "같은 암호를 고른 기기나 응답만 잃은 재시도는 그대로 통과한다");
+  });
+  test("검증기 없이 금고만 올라간 가구 — 금고를 여는 키만 등록된다", async () => {
+    const [A, B] = await keys, st = server({ envelope: await vault(A) });
+    await assert.rejects(claim(st, B), e => e.taken && !e.verifier && /이미 다른 암호로 잠근 금고/.test(e.message));
+    assert.equal(st.sets, 0, "틀린 키로는 등록을 시도하지도 않는다");
+    await claim(st, A);
+    assert.ok(await open(A, st.verifier));
+  });
+  test("검증기가 이미 나중 암호로 덮어써진 가구 — 금고를 여는 기기의 키를 버리게 하지 않는다", async () => {
+    const [A, B] = await keys, wrong = await newVerifier(B, kdfSalt), st = server({ verifier: wrong, envelope: await vault(A) });
+    assert.equal(await claim(st, A, wrong), wrong);
+  });
+  test("금고도 검증기도 열지 못하는 키면 암호를 다시 묻는다", async () => {
+    const [A, B] = await keys, v = await newVerifier(A, kdfSalt);
+    for(const envelope of [null, await vault(A)])
+      await assert.rejects(claim(server({ verifier: v, envelope }), B, v), e => e.taken && e.verifier === v);
+  });
+  test("소유자가 아니면 등록하지 못한다 — 금고를 여는 암호면 들어올 수는 있다", async () => {
+    const [A] = await keys;
+    await assert.rejects(claim(server({ role: "editor" }), A), e => e.status === 403);
+    assert.equal(await claim(server({ role: "editor", envelope: await vault(A) }), A), null);
   });
 });
 
