@@ -139,6 +139,21 @@ try{
   await page.keyboard.press("Escape");
   check("Escape로 복원", !(await page.$("#tblAssets td input")));
 
+  /* 메모만 고치거나 Tab 으로 지나가도 소수점 수량이 잘리지 않는다 (회귀) */
+  await page.fill("#qa-name", "소수점 코인"); await page.fill("#qa-qty", "0.12345678"); await page.fill("#qa-avg", "1234567.891");
+  await page.click("#qaAdd"); await page.waitForTimeout(200);
+  const coin = () => page.evaluate(() => new Promise(resolve => { const rq = indexedDB.open("assetmanager");
+    rq.onsuccess = () => { const g = rq.result.transaction("kv").objectStore("kv").get("db:h1"); g.onsuccess = () => resolve(g.result.assets.find(a => a.name === "소수점 코인")); }; }));
+  await page.click("#tblAssets tr.sel td"); await page.click("#btnEdit");
+  await page.fill("#fm-memo", "메모만 수정"); await page.click("#fmSave"); await page.waitForTimeout(200);
+  let cn = await coin();
+  check("상세 창에서 메모만 고치면 수량이 그대로다", cn.memo === "메모만 수정" && cn.qty === 0.12345678 && cn.avg === 1234567.891, cn.qty + " / " + cn.avg);
+  const savedAt = cn.updatedAt;
+  await page.dblclick("#tblAssets tr.sel td[data-f=code]");
+  for(let i = 0; i < 3; i++){ await page.keyboard.press("Tab"); await page.waitForTimeout(100); }
+  await page.keyboard.press("Escape"); await page.waitForTimeout(100); cn = await coin();
+  check("표에서 Tab 으로 지나가기만 하면 저장하지 않는다", cn.qty === 0.12345678 && cn.updatedAt === savedAt, String(cn.qty));
+
   /* 시세 갱신 (가짜 서버 1회 왕복) */
   await page.click("#btnRefresh");
   await page.waitForFunction(() => /시세 갱신 완료/.test(document.querySelector("#status").textContent), null, { timeout: 10000 });

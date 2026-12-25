@@ -6,7 +6,7 @@ import { buildRows, totals, groupSum, resolveLoanLinks, loansFor, loanToValue } 
 import { reconstruct, indexHistory, priceAt, pullSeries } from "./core/timeseries.js";
 import { pool } from "./core/pool.js";
 import * as F from "./format.js";
-import { fmtWon, fmtNum, fmtPct, pnum, todayISO, nowKST, dOf, addDays, isoOf, maskAcct, marketOf,
+import { fmtWon, fmtNum, editNum, fmtPct, pnum, todayISO, nowKST, dOf, addDays, isoOf, maskAcct, marketOf,
          C, PAL, CLS_COLOR, CLASSES, CATS, MODES, MODE_DESC, DEFMODE, INDEXES, RTMS_KINDS, LAWD, OWNERS_DEFAULT } from "./format.js";
 import { emptyChart, lineChart, donutChart, groupedBar, stackedBar, stackedArea, treemap } from "./charts.js";
 import * as Store from "./store.js";
@@ -260,7 +260,7 @@ function beginEdit(td){
       .map(v => h("option", { value: v, selected: v === a[f] }, v)));
   }else{
     inp = h("input", { type: "text", class: kind === "num" ? "num" : null,
-      value: kind === "num" ? (a[f] ? fmtNum(a[f], 4) : "") : (a[f] == null ? "" : a[f]) });
+      value: kind === "num" ? editNum(a[f]) : (a[f] == null ? "" : a[f]) });
   }
   replace(td, inp); inp.focus(); if(inp.select) inp.select();
   let done = false;
@@ -352,7 +352,7 @@ function openAssetForm(id){
       else if(kind === "cmp") ctrl = h("select", { id: "fm-" + f }, h("option", { value: "simple", selected: a.compound !== "monthly" }, "단리"), h("option", { value: "monthly", selected: a.compound === "monthly" }, "월복리"));
       else if(kind === "secures") ctrl = h("select", { id: "fm-" + f }, h("option", { value: "" }, "(없음)"), props.map(p => h("option", { value: p.id, selected: String(p.id) === String(a.secures || "") }, p.name)));
       else if(kind === "date") ctrl = h("input", { type: "date", id: "fm-" + f, value: a[f] || "" });
-      else ctrl = h("input", { type: "text", id: "fm-" + f, class: kind === "num" ? "num" : null, value: kind === "num" ? (a[f] ? fmtNum(a[f], 4) : "") : (a[f] == null ? "" : a[f]) });
+      else ctrl = h("input", { type: "text", id: "fm-" + f, class: kind === "num" ? "num" : null, value: kind === "num" ? editNum(a[f]) : (a[f] == null ? "" : a[f]) });
       return h("div", { class: "field" }, h("label", { for: "fm-" + f }, label), ctrl);
     })),
     title === "평가 정보" ? h("div", { class: "note", id: "fmModeDesc", style: { marginTop: "6px" } }) : null,
