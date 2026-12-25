@@ -3,7 +3,7 @@
 import { h, replace, clear, table } from "./core/html.js";
 import { evaluate, priceKey, FLAG, TAX_INTEREST } from "./core/valuation.js";
 import { buildRows, totals, groupSum, resolveLoanLinks, loansFor, loanToValue } from "./core/aggregate.js";
-import { reconstruct, indexHistory, priceAt } from "./core/timeseries.js";
+import { reconstruct, indexHistory, priceAt, pullSeries } from "./core/timeseries.js";
 import { pool } from "./core/pool.js";
 import * as F from "./format.js";
 import { fmtWon, fmtNum, fmtPct, pnum, todayISO, nowKST, dOf, addDays, isoOf, maskAcct, marketOf,
@@ -590,21 +590,26 @@ function runTrend(){
   const chg = r.asset.at(-1) - r.asset[0];
   status("추정 시계열 · 기간 변동 " + fmtWon(chg) + " (" + fmtPct(r.asset[0] ? chg / r.asset[0] * 100 : null) + ")");
 }
+/** 한 종목의 일별 시세를 이어 받는다. 받은 범위는 봉투가 아니라 이 기기의 meta 에 적는다 —
+ *  공개 시세는 기기마다 따로 쌓이므로, 다른 기기가 받은 범위를 믿으면 빈 채로 남는다. */
+async function pullHistory(a, years, got){
+  const key = priceKey(a);
+  const r = await pullSeries(from => api.history(a.market || "KR", a.code, from), got[key], { today: todayISO(), years });
+  r.rows.forEach(([d, p]) => putHist(key, d, p));
+  got[key] = r.got;
+  return r;
+}
+const histGot = async () => (await Store.getMeta(S.hh.id)).hist || {};
 async function fetchAllHistory(){
   const list = active().filter(a => a.mode === "AUTO" && a.code);
-  const years = parseFloat($("#trYears").value) || 3;
+  const years = parseFloat($("#trYears").value) || 3, got = await histGot();
   let ok = 0, fail = 0;
   const res = await pool(list, async (a, i) => {
     progress(i + 1, list.length); status("일별 시세 " + (i + 1) + "/" + list.length + " · " + a.name);
-    const key = priceKey(a), have = Object.keys(S.db.hist[key] || {}).sort();
-    const from = have.length ? addDays(have.at(-1), 1) : addDays(todayISO(), -Math.round(365 * years));   // 증분 수신
-    if(from > todayISO()) return 0;
-    const r = await api.history(a.market || "KR", a.code, from);
-    r.rows.forEach(([d, p]) => putHist(key, d, p));
-    return r.rows.length;
+    return (await pullHistory(a, years, got)).rows.length;
   }, 4);
   res.forEach(r => r.ok ? ok++ : fail++);
-  progress(0, 0); save(); status("일별 시세 수신 — 성공 " + ok + " / 실패 " + fail); runTrend();
+  progress(0, 0); await save(); await Store.setMeta(S.hh.id, { hist: got }); status("일별 시세 수신 — 성공 " + ok + " / 실패 " + fail); runTrend();
 }
 function saveSnapshot(){
   const detail = {}; groupSum(S.rows, "cat").forEach(g => detail[g.k] = Math.round(g.value));
@@ -774,10 +779,8 @@ function bind(){
   $("#btnDtFetch").addEventListener("click", async () => {
     const a = byId($("#dtSel").value); if(!a) return;
     status(a.name + " 일별 시세 받는 중…");
-    try{ const key = priceKey(a), have = Object.keys(S.db.hist[key] || {}).sort();
-      const from = have.length ? addDays(have.at(-1), 1) : addDays(todayISO(), -Math.round(365 * Math.max(parseFloat($("#dtRange").value), 1)));
-      const r = await api.history(a.market || "KR", a.code, from); r.rows.forEach(([d, p]) => putHist(key, d, p));
-      save(); renderDetail(); status(a.name + " 일별 시세 " + r.rows.length + "일 추가" + (r.cached ? " (서버 캐시)" : ""));
+    try{ const got = await histGot(), r = await pullHistory(a, Math.max(parseFloat($("#dtRange").value), 1), got);
+      await save(); await Store.setMeta(S.hh.id, { hist: got }); renderDetail(); status(a.name + " 일별 시세 " + r.rows.length + "일 받음" + (r.cached ? " (서버 캐시)" : ""));
     }catch(e){ status("일별 시세 실패: " + e.message); }
   });
   $("#tblRe").addEventListener("click", e => { const tr = e.target.closest("tr[data-id]"); if(!tr) return;
@@ -801,7 +804,8 @@ function bind(){
   $("#btnWipe").addEventListener("click", async () => { if(!confirm("이 가구의 모든 자산·거래·시세이력·가계부를 삭제합니다. 서버 봉투도 빈 상태로 덮어씁니다. 계속할까요?")) return;
     const t = Date.now(); S.db.assets.forEach(a => S.db.tomb["assets:" + a.id] = t); S.db.trades.forEach(x => S.db.tomb["trades:" + x.id] = t);
     for(const c of ["entries", "recurring", "events"]) S.db.ledger[c].forEach(x => S.db.tomb["ledger." + c + ":" + x.id] = t);
-    S.db = { ...Store.EMPTY(), set: S.db.set, tomb: S.db.tomb, seq: S.db.seq }; await save({ syncNow: true }); boot2(); status("전체 삭제 완료"); });
+    S.db = { ...Store.EMPTY(), set: S.db.set, tomb: S.db.tomb, seq: S.db.seq };
+    await Store.setMeta(S.hh.id, { hist: undefined }); await save({ syncNow: true }); boot2(); status("전체 삭제 완료"); });
   $("#mask").addEventListener("click", e => { if(e.target.id === "mask") closeModal(); });
   document.addEventListener("keydown", e => { if(e.key === "Escape" && $("#mask").classList.contains("on")) closeModal(); });
   window.addEventListener("online", () => { S.online = true; syncUp(); });

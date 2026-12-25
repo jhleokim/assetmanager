@@ -23,7 +23,7 @@ function findChrome(root){
 }
 
 /* ── 가짜 API ─────────────────────────────────────────────────────────── */
-const state = { version: 0, envelope: null, verifier: null, puts: [], down: false, putDelay: 0 };
+const state = { version: 0, envelope: null, verifier: null, puts: [], down: false, putDelay: 0, histFrom: [] };
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".json": "application/json" };
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
@@ -42,7 +42,7 @@ const server = http.createServer(async (req, res) => {
     if(url.pathname === "/api/household/verifier"){ state.verifier = await body(); return send(200, { ok: true }); }
     if(url.pathname === "/api/quote") return send(200, { quotes: { "KR:005930": { price: 71000, diff: 500, rate: 0.7 }, "KR:360750": { price: 25500 },
       "US:AAPL": { price: 210 }, FX: { USD: 1380 }, "IDX:KOSPI": { price: 2800, diff: 10, rate: 0.36 } }, errors: { "KR:000660": "시세 없음" } });
-    if(url.pathname === "/api/history") return send(200, { rows: [["2026-08-01", 70000], ["2026-08-15", 70500], ["2026-09-01", 71000]], cached: false });
+    if(url.pathname === "/api/history"){ state.histFrom.push(url.searchParams.get("from")); return send(200, { rows: [["2026-08-01", 70000], ["2026-08-15", 70500], ["2026-09-01", 71000]], cached: false }); }
     if(url.pathname === "/api/rtms") return send(200, { months: ["202609", "202608"], cachedMonths: 1, errors: [], totalDeals: 3,
       deals: [{ date: "2026-08-14", name: "송도더샵", dong: "송도동", area: 84.98, floor: "12", amount: 920e6, unit: 10826 }],
       summary: { value: 925e6, n: 3, outliers: 0, unitMedian: 10880, unitMin: 10700, unitMax: 11000, lastDate: "2026-08-14", lastAmount: 920e6 }, msg: "" });
@@ -146,6 +146,17 @@ try{
   await page.waitForSelector("#chTrend1 svg", { timeout: 10000 });
   check("자산 추이 차트 (투입원금 시계열)", true);
   check("추정 구간 안내 표시", /추정/.test(await page.textContent("#trFlags")));
+
+  /* 시세 갱신을 먼저 눌러도 과거 일별 시세를 받는다. 두 번째부터는 이어 받는다 (회귀) */
+  const autos = await page.$$eval("#dtSel option", o => o.length);
+  const pullAll = async () => { state.histFrom.length = 0; await page.evaluate(() => { document.querySelector("#status").textContent = ""; });
+    await page.click("#btnTrendFetch"); await page.waitForFunction(() => /추정 시계열/.test(document.querySelector("#status").textContent), null, { timeout: 10000 }); };
+  const daysAgo = iso => (Date.now() - new Date(iso)) / 86400e3;
+  await pullAll();
+  check("[일괄 수신]이 종목마다 3년 전부터 요청한다", state.histFrom.length === autos && state.histFrom.every(d => daysAgo(d) > 1093),
+        "종목 " + autos + "개, 요청 " + state.histFrom.length + "번 " + state.histFrom[0]);
+  await pullAll();
+  check("다시 누르면 받은 마지막 날부터 이어 받는다", state.histFrom.length === autos && state.histFrom.every(d => d === "2026-09-01"), state.histFrom.join(","));
 
   /* 부동산 실거래가 */
   await page.click("#nav-re"); await page.click("#tblRe tbody tr[data-id]");
