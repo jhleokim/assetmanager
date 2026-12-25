@@ -5,7 +5,7 @@
  *  - 동기화는 가구당 봉투 하나. 낙관적 버전 + id·updatedAt 기준 병합. */
 import { deriveKey, deriveKeyFor, seal, open, makeVerifier, checkPassphrase } from "./core/crypto.js";
 import { defaultSettings } from "./core/ledger.js";
-import { splitHist, joinHist, vaultBody, sealFitted, VAULT_MAX_BYTES } from "./core/vault.js";
+import { splitHist, joinHist, vaultBody, sealFitted, pruneHist, pruneSnaps, VAULT_MAX_BYTES } from "./core/vault.js";
 
 const DB_NAME = "assetmanager", DB_VER = 2;
 export const EMPTY = () => ({ v: 3, seq: 1, assets: [], trades: [], hist: {}, snaps: [], set: {}, tomb: {}, ledger: emptyLedger() });
@@ -236,6 +236,13 @@ export async function sync({ api, householdId, key, kdfSalt, local, today }){
   }
   await setMeta(householdId, { syncedAt: Date.now(), version: base, bytes: bytes || undefined });
   return { db: merged, version: base, pushed, pulled: !!remoteDb, bytes, pruned };
+}
+/** 동기화 결과를 화면의 현재 상태에 반영한다.
+ *  봉인·업로드가 도는 동안에도 입력은 계속되고, 그 변경은 결과(r.db)에 없다. 통째로 바꾸면 그대로 사라진다.
+ *  솎기가 있었다면 병합이 솎아낸 것을 현재 상태에서 되살리지 않도록 같은 규칙으로 한 번 더 솎는다. */
+export function applySync(current, r, { today }){
+  const db = merge(current, r.db);
+  return r.pruned ? { ...db, hist: pruneHist(db.hist, { today }), snaps: pruneSnaps(db.snaps, { today }) } : db;
 }
 /** 서버에 올릴 내용이 실제로 달라졌는지 — 공개 시세 차이로 헛푸시하지 않는다 */
 const strip = d => { const v = vaultBody(d);

@@ -23,7 +23,7 @@ function findChrome(root){
 }
 
 /* ── 가짜 API ─────────────────────────────────────────────────────────── */
-const state = { version: 0, envelope: null, verifier: null, puts: [], down: false };
+const state = { version: 0, envelope: null, verifier: null, puts: [], down: false, putDelay: 0 };
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".json": "application/json" };
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
@@ -36,7 +36,9 @@ const server = http.createServer(async (req, res) => {
     if(url.pathname === "/api/vault" && req.method === "GET") return send(200, { version: state.version, envelope: state.envelope });
     if(url.pathname === "/api/vault" && req.method === "PUT"){ const b = await body(); state.puts.push(b);
       if(b.baseVersion !== state.version) return send(409, { error: "conflict", version: state.version });
-      state.version++; state.envelope = b.envelope; return send(200, { version: state.version }); }
+      state.version++; state.envelope = b.envelope; const version = state.version;
+      if(state.putDelay) await new Promise(r => setTimeout(r, state.putDelay));           // 느린 업로드 흉내
+      return send(200, { version }); }
     if(url.pathname === "/api/household/verifier"){ state.verifier = await body(); return send(200, { ok: true }); }
     if(url.pathname === "/api/quote") return send(200, { quotes: { "KR:005930": { price: 71000, diff: 500, rate: 0.7 }, "KR:360750": { price: 25500 },
       "US:AAPL": { price: 210 }, FX: { USD: 1380 }, "IDX:KOSPI": { price: 2800, diff: 10, rate: 0.36 } }, errors: { "KR:000660": "시세 없음" } });
@@ -281,6 +283,22 @@ try{
   const both = ["PC-1", "PC-2", "PC-3", "폰-1", "폰-2", "폰-3"], m1 = await memosOf(page), m2 = await memosOf(page2);
   check("두 기기가 각자 추가한 6건이 양쪽에 모두 있다", both.every(m => m1.includes(m) && m2.includes(m)),
         "PC " + both.filter(m => m1.includes(m)).join(",") + " / 폰 " + both.filter(m => m2.includes(m)).join(","));
+  await page2.context().close();
+
+  /* 느린 업로드 중에 입력한 항목이 동기화가 끝난 뒤에도 남고, 스스로 다시 올라간다 (회귀) */
+  await page.click("#nav-ledger"); state.putDelay = 1200;
+  const putsSlow = state.puts.length;
+  await lgAddOn(page, "업로드 전");
+  while(state.puts.length === putsSlow) await page.waitForTimeout(50);            // 저장 2.5초 뒤 업로드가 시작된다
+  await lgAddOn(page, "업로드 중");
+  await page.waitForFunction(() => /동기화됨/.test(document.querySelector("#syncMsg").textContent), null, { timeout: 10000 });
+  await page.waitForTimeout(200);
+  const slow = await memosOf(page);
+  check("업로드 중에 입력한 항목이 남는다", slow.includes("업로드 전") && slow.includes("업로드 중"), slow.slice(0, 3).join(","));
+  check("아직 안 올라간 것이 있으면 미동기화로 보인다", /미동기화/.test(await page.textContent("#barStore")));
+  await page.waitForFunction(() => /✓ 동기화/.test(document.querySelector("#barStore").textContent), null, { timeout: 10000 }).catch(() => {});
+  check("업로드 중에 입력한 항목도 스스로 올라간다", state.puts.length === putsSlow + 2, "PUT " + (state.puts.length - putsSlow) + "회");
+  state.putDelay = 0;
 
   /* 좁은 화면 — 폰에서 본문이 가로로 넘치면 안 된다 (표 자체의 스크롤은 허용) */
   await page.setViewportSize({ width: 390, height: 844 });

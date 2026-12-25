@@ -25,7 +25,7 @@ const S = {
   quotes: {}, quoteAt: {}, fx: { USD: 1380 }, idx: {}, quoteErrs: {},
   rows: [], tot: null, links: new Map(),
   sel: { asset: null, cat: null, re: null }, sort: { f: null, dir: 1 },
-  deals: [], reSummary: null, online: true, syncing: false, dirty: false,
+  deals: [], reSummary: null, online: true, syncing: false, dirty: false, rev: 0,
   offline: false, pendingVerifier: null, vaultBytes: 0, households: [], booted: false
 };
 const ctx = () => ({ quotes: S.quotes, fx: S.fx, ref: todayISO(), taxRate: S.db.set.afterTax ? TAX_INTEREST : 0 });
@@ -38,22 +38,25 @@ const owners = () => { const s = new Set(S.db.assets.map(a => a.owner).filter(Bo
 const touch = o => { o.updatedAt = Date.now(); return o; };
 
 /* ── 저장 · 동기화 ────────────────────────────────────────────────────── */
+const SYNC_DELAY = 2500;
 let saveTimer = null;
 async function save({ syncNow = false } = {}){
-  S.dirty = true;
+  S.dirty = true; S.rev++;
   await Store.saveLocal(S.hh.id, S.db);
   paintStore();
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(syncUp, syncNow ? 0 : 2500);
+  saveTimer = setTimeout(syncUp, syncNow ? 0 : SYNC_DELAY);
 }
 async function syncUp(){
   if(!S.key || S.syncing) return;
   if(S.offline && !(await goOnline())){ syncMsg("오프라인 — 이 기기에만 저장됩니다", true); paintStore(); return; }
   S.syncing = true; syncMsg("동기화 중…");
+  const rev = S.rev;                            // 여기서부터 끝날 때까지 바뀐 것은 이번 봉투에 없을 수 있다
   try{
     const r = await Store.sync({ api, householdId: S.hh.id, key: S.key, kdfSalt: S.hh.kdfSalt,
                                  local: S.db, today: todayISO() });
-    S.db = r.db; S.dirty = false; S.vaultBytes = r.bytes || S.vaultBytes;
+    S.db = Store.applySync(S.db, r, { today: todayISO() });
+    S.dirty = S.rev !== rev; S.vaultBytes = r.bytes || S.vaultBytes;
     await Store.saveLocal(S.hh.id, S.db);
     syncMsg("동기화됨 v" + r.version + (r.pulled ? " · 병합" : "") + (r.pruned ? " · 오래된 시세 정리" : ""), false);
     if(r.pulled || r.pruned) renderAll();
@@ -62,6 +65,8 @@ async function syncUp(){
     if(!navigator.onLine) S.offline = true;
   }
   S.syncing = false; paintStore();
+  // 도는 동안 불린 syncUp 은 그냥 돌아갔다. 그 사이 저장한 것이 있으면 한 번 더 올린다
+  if(S.rev !== rev){ clearTimeout(saveTimer); saveTimer = setTimeout(syncUp, SYNC_DELAY); }
 }
 /** 서버에 다시 닿는지 확인하고, 닿으면 오프라인 동안 밀린 일을 처리한다 */
 async function goOnline(){

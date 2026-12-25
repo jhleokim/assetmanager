@@ -2,11 +2,12 @@
  *  app/core/* 는 tools/build.js 가 core/ 에서 복사하므로 npm test 가 먼저 build 를 돌린다. */
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { merge, migrate, newId, EMPTY, emptyLedger } from "./store.js";
+import { merge, migrate, newId, applySync, EMPTY, emptyLedger } from "./store.js";
 import { sample } from "./sample.js";
 import { resolveLoanLinks } from "./core/aggregate.js";
 import { quantityAt } from "./core/timeseries.js";
 import { expandRecurring, skipKey } from "./core/ledger.js";
+import { pruneSeries, pruneSnaps } from "./core/vault.js";
 
 const base = (o = {}) => ({ ...EMPTY(), ...o });
 const snap = (ts, v) => ({ ts, asset: v, debt: 0, net: v, basis: v, detail: {} });
@@ -82,6 +83,49 @@ describe("병합 — id·updatedAt 기준, 삭제는 묘비로", () => {
     const out = merge(a, b).hist;
     assert.deepEqual(Object.keys(out["KR:005930"]).sort(), ["2026-08-01", "2026-09-01"]);
     assert.ok(out["RE:1"]);
+  });
+});
+
+describe("동기화 결과 반영 — 업로드가 도는 동안 바뀐 것을 잃지 않는다 (회귀)", () => {
+  const entry = (id, memo, t) => ({ id, date: "2026-12-01", amount: 1000, kind: "expense", cat: "식비", sub: "마트", memo, updatedAt: t });
+  const memos = d => d.ledger.entries.map(e => e.memo).sort();
+  const today = "2026-12-25";
+  /** main.syncUp 과 같은 순서: 병합한 것을 올리는 사이에 during() 이 화면 상태를 바꾼다 */
+  const run = (local, remote, during, pruned = false) => {
+    const r = { db: merge(local, remote), pruned };
+    during(local);
+    return applySync(local, r, { today });
+  };
+  const local = () => base({ ledger: { ...emptyLedger(), entries: [entry(1, "처음", 100), entry(2, "지울 것", 100)] } });
+  const remote = () => base({ ledger: { ...emptyLedger(), entries: [entry(1, "처음", 100), entry(2, "지울 것", 100), entry(3, "다른 기기", 100)] } });
+
+  test("추가한 항목이 남는다", () => {
+    const out = run(local(), remote(), d => d.ledger.entries.push(entry(4, "업로드 중 입력", 200)));
+    assert.deepEqual(memos(out), ["다른 기기", "업로드 중 입력", "지울 것", "처음"]);
+  });
+  test("지운 항목이 되살아나지 않는다", () => {
+    const out = run(local(), remote(), d => { d.tomb["ledger.entries:2"] = 200; d.ledger.entries = d.ledger.entries.filter(e => e.id !== 2); });
+    assert.deepEqual(memos(out), ["다른 기기", "처음"]);
+  });
+  test("고친 항목은 고친 대로 남는다 — 서버 쪽이 이겼던 항목이라도", () => {
+    const srv = remote(); srv.ledger.entries[0] = entry(1, "다른 기기가 고침", 150);
+    const out = run(local(), srv, d => Object.assign(d.ledger.entries[0], { memo: "업로드 중 고침", updatedAt: 200 }));
+    assert.deepEqual(memos(out), ["다른 기기", "업로드 중 고침", "지울 것"]);
+  });
+  test("바뀐 것이 없으면 동기화 결과 그대로다", () => {
+    const l = local(), r = remote(), out = run(l, r, () => {});
+    assert.deepEqual({ ...out, seq: 0 }, { ...merge(l, r), seq: 0 });
+  });
+  test("솎아낸 옛 시세·스냅샷은 되살아나지 않고, 그 사이 들어온 것은 남는다", () => {
+    const days = Array.from({ length: 28 }, (_, i) => "2024-01-" + String(i + 1).padStart(2, "0"));
+    const cur = base({ hist: { "KR:005930": Object.fromEntries(days.map(d => [d, 70000])), "RE:1": Object.fromEntries(days.map(d => [d, 9e8])) },
+                       snaps: days.map(d => snap(d + "T10:00:00", 1)) });
+    const thin = { ...cur, hist: { ...cur.hist, "KR:005930": pruneSeries(cur.hist["KR:005930"], { today }) }, snaps: pruneSnaps(cur.snaps, { today }) };
+    cur.hist["KR:005930"][today] = 71000; cur.snaps.push(snap(today + "T10:00:00", 2));
+    const out = applySync(cur, { db: thin, pruned: true }, { today });
+    assert.deepEqual(Object.keys(out.hist["KR:005930"]).sort(), [...Object.keys(thin.hist["KR:005930"]), today].sort());
+    assert.deepEqual(out.snaps.map(s => s.ts.slice(0, 10)), ["2024-01-28", today]);
+    assert.equal(Object.keys(out.hist["RE:1"]).length, 28, "내가 적은 부동산 평가액은 솎지 않는다");
   });
 });
 
